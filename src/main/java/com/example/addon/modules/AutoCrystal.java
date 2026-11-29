@@ -31,6 +31,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ClipContext;
@@ -52,14 +53,23 @@ public class AutoCrystal extends Module {
 
     private enum Lethality { None, Pop, Kill }
 
-    private record Eval(LivingEntity target, double damage, Lethality lethality) {
+    private record Eval(LivingEntity target, double damage, Lethality lethality, double bias) {
+        Eval(LivingEntity target, double damage, Lethality lethality) {
+            this(target, damage, lethality, 0);
+        }
+
+        Eval biased(double b) {
+            return new Eval(target, damage, lethality, b);
+        }
+
         boolean better(Eval other) {
             return other == null || lethality.ordinal() > other.lethality.ordinal()
-                || (lethality == other.lethality && damage > other.damage);
+                || (lethality == other.lethality && damage + bias > other.damage + other.bias);
         }
     }
 
     private static final EquipmentSlot[] ARMOR = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+    private static final Direction[] SUPPORT = {Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgPlace = settings.createGroup("Place");
@@ -125,6 +135,26 @@ public class AutoCrystal extends Module {
         .name("damage-ratio").description("Minimum target damage divided by self damage for placements.")
         .defaultValue(1.0).min(0).sliderMax(5).visible(place::get).build());
 
+    private final Setting<Double> facePenalty = sgPlace.add(new DoubleSetting.Builder()
+        .name("face-penalty").description("Damage handicap for crystals above the target's feet, so feet spots win ties.")
+        .defaultValue(2.0).min(0).sliderMax(10).visible(place::get).build());
+
+    private final Setting<Boolean> placeObsidian = sgPlace.add(new BoolSetting.Builder()
+        .name("place-obsidian").description("Places obsidian near the target's feet when it enables a better crystal.")
+        .defaultValue(true).visible(place::get).build());
+
+    private final Setting<Integer> obsidianDelay = sgPlace.add(new IntSetting.Builder()
+        .name("obsidian-delay").description("Ticks between obsidian placements.")
+        .defaultValue(1).min(0).sliderMax(10).visible(() -> place.get() && placeObsidian.get()).build());
+
+    private final Setting<Double> obsidianPenalty = sgPlace.add(new DoubleSetting.Builder()
+        .name("obsidian-penalty").description("Extra damage an obsidian spot needs over an existing base.")
+        .defaultValue(1.5).min(0).sliderMax(10).visible(() -> place.get() && placeObsidian.get()).build());
+
+    private final Setting<Double> obsidianMinDamage = sgPlace.add(new DoubleSetting.Builder()
+        .name("obsidian-min-damage").description("Minimum damage the crystal must deal for obsidian to be placed. Kills and pops always qualify.")
+        .defaultValue(6.0).min(0).sliderMax(20).visible(() -> place.get() && placeObsidian.get()).build());
+
     private final Setting<Boolean> facePlace = sgPlace.add(new BoolSetting.Builder()
         .name("face-place").description("Drops minimum damage to 0.6 on low health, weak armor or portals.")
         .defaultValue(true).build());
@@ -179,12 +209,20 @@ public class AutoCrystal extends Module {
         .name("line-color").description("Line color.")
         .defaultValue(new SettingColor(255, 0, 255, 255)).visible(render::get).build());
 
+    private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
+        .name("debug").description("Prints why nothing was placed.")
+        .defaultValue(false).build());
+
     private final Set<Integer> attacked = new HashSet<>();
     private final List<LivingEntity> targets = new ArrayList<>();
     private final List<Player> friends = new ArrayList<>();
     private LivingEntity forcedTarget;
     private BlockPos forcedPos, renderPos;
-    private int ticks, lastPlace, lastBreak, forcedTick, lastForced, renderTick;
+    private int ticks, lastPlace, lastBreak, forcedTick, lastForced, renderTick, lastObby;
+    private BlockPos lastMined;
+    private Player lastMineTarget;
+    private int lastMineTick;
+    private String why = "none";
 
     public AutoCrystal() {
         super(AddonTemplate.CATEGORY, "auto-crystal", "Places and breaks crystals with kill, pop and friend awareness, and fires the moment AutoMine breaks a surround block.");
@@ -197,7 +235,10 @@ public class AutoCrystal extends Module {
         friends.clear();
         forcedTarget = null;
         forcedPos = renderPos = null;
-        ticks = lastPlace = lastBreak = forcedTick = lastForced = renderTick = 0;
+        lastMined = null;
+        lastMineTarget = null;
+        why = "none";
+        ticks = lastPlace = lastBreak = forcedTick = lastForced = renderTick = lastMineTick = lastObby = 0;
     }
 
     public void onSurroundBroken(BlockPos pos, Player player) {
@@ -217,6 +258,7 @@ public class AutoCrystal extends Module {
 
         ticks++;
         attacked.clear();
+        trackMine();
 
         if (pauseEating.get() && mc.player.isUsingItem()) return;
 
@@ -242,10 +284,10 @@ public class AutoCrystal extends Module {
             if (!update.getBlockState().isAir()) return;
 
             later(() -> {
-                AutoMine autoMine = Modules.get().get(AutoMine.class);
-                if (autoMine != null && autoMine.isActive() && pos.equals(autoMine.getMinedPos())) {
-                    onSurroundBroken(pos, autoMine.getMineTarget());
-                }
+                AutoMine am = Modules.get().get(AutoMine.class);
+                if (am == null || !am.isActive()) return;
+                if (pos.equals(am.getMinedPos())) onSurroundBroken(pos, am.getMineTarget());
+                else if (pos.equals(lastMined) && ticks - lastMineTick <= 40) onSurroundBroken(pos, lastMineTarget);
             });
         }
     }
@@ -254,6 +296,15 @@ public class AutoCrystal extends Module {
         mc.execute(() -> mc.execute(() -> {
             if (isActive() && mc.player != null && mc.level != null) runnable.run();
         }));
+    }
+
+    private void trackMine() {
+        AutoMine am = Modules.get().get(AutoMine.class);
+        if (am == null || !am.isActive() || am.getMinedPos() == null) return;
+
+        lastMined = am.getMinedPos().immutable();
+        lastMineTarget = am.getMineTarget();
+        lastMineTick = ticks;
     }
 
     private void refreshTargets() {
@@ -299,41 +350,72 @@ public class AutoCrystal extends Module {
         }
 
         BlockPos base = forcedPos.below();
-        if (ticks - lastForced < 2 || !isBase(base) || !canPlace(base)) return;
+        if (ticks - lastForced < 2 || !canPlace(base)) return;
+
+        BlockHitResult hit = null;
+        if (!isBase(base)) {
+            if (!placeObsidian.get() || !InvUtils.findInHotbar(Items.OBSIDIAN).found()) return;
+            hit = obsidianHit(base, mc.player.getEyePosition());
+            if (hit == null) return;
+        }
 
         LivingEntity only = forcedTarget != null && forcedTarget.isAlive() ? forcedTarget : null;
         if (evaluate(crystalCenter(base), true, mineMinDamage.get(), only) == null) return;
 
-        if (placeCrystal(base)) lastForced = ticks;
+        if (placeCrystal(base, hit)) lastForced = ticks;
     }
 
     private void placeBest() {
         Vec3 eye = mc.player.getEyePosition();
         BlockPos origin = BlockPos.containing(eye);
         int r = (int) Math.ceil(placeRange.get());
+        boolean obby = placeObsidian.get() && ticks - lastObby >= obsidianDelay.get() && InvUtils.findInHotbar(Items.OBSIDIAN).found();
 
         BlockPos best = null;
+        BlockHitResult bestHit = null;
         Eval bestEval = null;
+        int bases = 0, free = 0;
+        why = "none";
 
         for (int x = -r; x <= r; x++) {
             for (int y = -r; y <= r; y++) {
                 for (int z = -r; z <= r; z++) {
                     BlockPos base = origin.offset(x, y, z);
-                    if (!isBase(base) || eye.distanceTo(Vec3.atCenterOf(base)) > placeRange.get()) continue;
+                    boolean existing = isBase(base);
+                    if (!existing && !(obby && nearFeet(base))) continue;
+                    if (eye.distanceTo(Vec3.atCenterOf(base).add(0, 0.5, 0)) > placeRange.get()) continue;
+                    bases++;
 
                     Vec3 center = crystalCenter(base);
                     if (!nearTarget(center) || !canPlace(base)) continue;
 
+                    BlockHitResult hit = null;
+                    if (!existing && (hit = obsidianHit(base, eye)) == null) continue;
+                    free++;
+
                     Eval eval = evaluate(center, true, Double.NaN, null);
-                    if (eval != null && eval.better(bestEval)) {
+                    if (eval == null) continue;
+                    if (!existing && eval.lethality() == Lethality.None && eval.damage() < obsidianMinDamage.get()) continue;
+
+                    double bias = 0;
+                    if (center.y > eval.target().getY() + 0.5) bias -= facePenalty.get();
+                    if (!existing) bias -= obsidianPenalty.get();
+                    eval = eval.biased(bias);
+
+                    if (eval.better(bestEval)) {
                         best = base;
+                        bestHit = hit;
                         bestEval = eval;
                     }
                 }
             }
         }
 
-        if (best != null && placeCrystal(best)) lastPlace = ticks;
+        if (best != null) {
+            if (placeCrystal(best, bestHit)) lastPlace = ticks;
+        } else if (debug.get() && ticks % 20 == 0) {
+            info("bases %d, placeable %d, last reject: %s", bases, free, why);
+        }
     }
 
     private void breakBest() {
@@ -380,32 +462,43 @@ public class AutoCrystal extends Module {
             }
         }
 
-        if (candidates.isEmpty()) return null;
-        if (antiFriendKill.get() && friendWouldDie(center)) return null;
+        if (candidates.isEmpty()) {
+            why = "min";
+            return null;
+        }
+        if (antiFriendKill.get() && friendWouldDie(center)) {
+            why = "friend";
+            return null;
+        }
 
         double self = damage(mc.player, center);
         Eval best = null;
 
         for (Eval e : candidates) {
-            if (reject(self, e.damage(), e.lethality(), placing, minFor(e.target(), placing, minOverride))) continue;
+            if (reject(self, e.damage(), e.lethality(), placing, !Double.isNaN(minOverride), minFor(e.target(), placing, minOverride))) continue;
             if (e.better(best)) best = e;
         }
 
         return best;
     }
 
-    private boolean reject(double self, double td, Lethality lethality, boolean placing, double min) {
+    private boolean reject(double self, double td, Lethality lethality, boolean placing, boolean forced, double min) {
         double myHealth = mc.player.getHealth() + mc.player.getAbsorptionAmount();
 
         if (antiSuicide.get() && self >= myHealth
-            && !(lethality == Lethality.Kill && mc.player.isHolding(Items.TOTEM_OF_UNDYING))) return true;
+            && !(lethality == Lethality.Kill && mc.player.isHolding(Items.TOTEM_OF_UNDYING))) return no("suicide");
 
         if (lethality == Lethality.Kill) return false;
 
-        if (placing && self > 0 && lethality != Lethality.Pop && td / self < damageRatio.get()) return true;
-        if (self > (placing ? maxPlaceSelf.get() : maxBreakSelf.get())) return true;
+        if (placing && !forced && self > 0 && lethality != Lethality.Pop && td / self < damageRatio.get()) return no("ratio");
+        if (self > (placing ? maxPlaceSelf.get() : maxBreakSelf.get())) return no("self");
 
-        return lethality != Lethality.Pop && td < min;
+        return lethality != Lethality.Pop && td < min && no("min");
+    }
+
+    private boolean no(String reason) {
+        why = reason;
+        return true;
     }
 
     private double minFor(LivingEntity t, boolean placing, double override) {
@@ -432,6 +525,15 @@ public class AutoCrystal extends Module {
     private boolean nearTarget(Vec3 center) {
         for (LivingEntity t : targets) {
             if (t.distanceToSqr(center) <= 100) return true;
+        }
+        return false;
+    }
+
+    private boolean nearFeet(BlockPos base) {
+        for (LivingEntity t : targets) {
+            BlockPos p = t.blockPosition();
+            int dy = base.getY() - p.getY();
+            if (dy >= -2 && dy <= 1 && Math.abs(base.getX() - p.getX()) <= 3 && Math.abs(base.getZ() - p.getZ()) <= 3) return true;
         }
         return false;
     }
@@ -469,29 +571,44 @@ public class AutoCrystal extends Module {
         else action.run();
     }
 
-    private boolean placeCrystal(BlockPos base) {
+    private Runnable useAction(Item item, BlockHitResult hit) {
         InteractionHand hand = InteractionHand.MAIN_HAND;
         int slot = -1;
 
-        if (mc.player.getOffhandItem().is(Items.END_CRYSTAL)) {
+        if (mc.player.getOffhandItem().is(item)) {
             hand = InteractionHand.OFF_HAND;
-        } else if (!mc.player.getMainHandItem().is(Items.END_CRYSTAL)) {
-            FindItemResult crystals = InvUtils.findInHotbar(Items.END_CRYSTAL);
-            if (!crystals.found()) return false;
-            slot = crystals.slot();
+        } else if (!mc.player.getMainHandItem().is(item)) {
+            FindItemResult found = InvUtils.findInHotbar(item);
+            if (!found.found()) return null;
+            slot = found.slot();
         }
 
-        BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(base).add(0, 0.5, 0), Direction.UP, base, false);
         int swapSlot = slot;
         InteractionHand useHand = hand;
 
-        Runnable action = () -> {
+        return () -> {
             int prev = mc.player.getInventory().getSelectedSlot();
             if (swapSlot != -1) mc.player.connection.send(new ServerboundSetCarriedItemPacket(swapSlot));
             mc.player.connection.send(new ServerboundUseItemOnPacket(useHand, hit, 0));
             mc.player.connection.send(new ServerboundSwingPacket(useHand));
             if (swapSlot != -1) mc.player.connection.send(new ServerboundSetCarriedItemPacket(prev));
         };
+    }
+
+    private boolean placeCrystal(BlockPos base, BlockHitResult obbyHit) {
+        Runnable crystal = useAction(Items.END_CRYSTAL, new BlockHitResult(Vec3.atCenterOf(base).add(0, 0.5, 0), Direction.UP, base, false));
+        if (crystal == null) return false;
+
+        Runnable action = crystal;
+        if (obbyHit != null) {
+            Runnable obby = useAction(Items.OBSIDIAN, obbyHit);
+            if (obby == null) return false;
+            action = () -> {
+                obby.run();
+                crystal.run();
+                lastObby = ticks;
+            };
+        }
 
         if (rotate.get()) Rotations.rotate(Rotations.getYaw(base), Rotations.getPitch(base), 50, action);
         else action.run();
@@ -499,6 +616,22 @@ public class AutoCrystal extends Module {
         renderPos = base.above();
         renderTick = ticks;
         return true;
+    }
+
+    private BlockHitResult obsidianHit(BlockPos pos, Vec3 eye) {
+        if (!mc.level.getBlockState(pos).canBeReplaced()) return null;
+        if (!mc.level.getEntities((Entity) null, new AABB(pos)).isEmpty()) return null;
+
+        for (Direction d : SUPPORT) {
+            BlockPos neighbor = pos.relative(d);
+            BlockState state = mc.level.getBlockState(neighbor);
+            if (state.isAir() || state.canBeReplaced()) continue;
+
+            Vec3 loc = Vec3.atCenterOf(neighbor).relative(d.getOpposite(), 0.5);
+            if (eye.distanceTo(loc) <= placeRange.get()) return new BlockHitResult(loc, d.getOpposite(), neighbor, false);
+        }
+
+        return null;
     }
 
     private boolean isBase(BlockPos base) {

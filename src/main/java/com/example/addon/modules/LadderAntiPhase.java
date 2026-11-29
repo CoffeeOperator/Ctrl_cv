@@ -1,5 +1,6 @@
 package com.example.addon.modules;
 
+import com.example.addon.AddonTemplate;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
@@ -14,6 +15,7 @@ import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSwingPacket;
@@ -33,6 +35,7 @@ import java.util.*;
 
 public class LadderAntiPhase extends Module {
     public enum Mode { Ladder, Vine, Scaffolding }
+    public enum RotMode { None, Server, Silent }
 
     private record Plan(BlockPos support, Direction face, Vec3 hit, AABB bounds) {}
     private record Flash(AABB box, int expiry) {}
@@ -82,7 +85,7 @@ public class LadderAntiPhase extends Module {
         .defaultValue(5).min(0).sliderMax(20).build());
 
     private final Setting<Integer> perCycle = sgPlace.add(new IntSetting.Builder()
-        .name("per-cycle").description("Maximum targets handled per cycle.")
+        .name("per-cycle").description("Maximum targets per cycle (Server rotation is limited to 1).")
         .defaultValue(3).range(1, 6).sliderRange(1, 6).build());
 
     private final Setting<Boolean> pull = sgPlace.add(new BoolSetting.Builder()
@@ -97,9 +100,9 @@ public class LadderAntiPhase extends Module {
         .name("sneak").description("Sneaks while placing so interactable blocks don't open instead.")
         .defaultValue(true).build());
 
-    private final Setting<Boolean> rotate = sgPlace.add(new BoolSetting.Builder()
-        .name("rotate").description("Rotates toward the support block when placing.")
-        .defaultValue(true).build());
+    private final Setting<RotMode> rotMode = sgPlace.add(new EnumSetting.Builder<RotMode>()
+        .name("rotate").description("Server uses Meteor's rotation system. Silent spoofs packets and restores your real rotation.")
+        .defaultValue(RotMode.Server).build());
 
     private final Setting<Boolean> pauseEating = sgPlace.add(new BoolSetting.Builder()
         .name("pause-eating").description("Pauses while using an item.")
@@ -126,7 +129,7 @@ public class LadderAntiPhase extends Module {
     private int ticks, lastCycle;
 
     public LadderAntiPhase() {
-        super(Categories.Combat, "ladder-anti-phase", "Places ladders, vines or scaffolding at a target's feet to block pearl phasing.");
+        super(AddonTemplate.CATEGORY, "ladder-anti-phase", "Places ladders, vines or scaffolding at a target's feet to block pearl phasing.");
     }
 
     @Override
@@ -153,9 +156,10 @@ public class LadderAntiPhase extends Module {
 
         targets.sort(Comparator.comparingDouble(p -> p.distanceToSqr(mc.player)));
 
+        int limit = rotMode.get() == RotMode.Server ? 1 : perCycle.get();
         List<Map.Entry<Player, Plan>> plans = new ArrayList<>();
         for (Player t : targets) {
-            if (plans.size() >= perCycle.get()) break;
+            if (plans.size() >= limit) break;
 
             Integer last = cooldowns.get(t.getUUID());
             if (last != null && ticks - last < retryDelay.get()) continue;
@@ -173,14 +177,22 @@ public class LadderAntiPhase extends Module {
 
         for (Map.Entry<Player, Plan> entry : plans) {
             Plan plan = entry.getValue();
+            double yaw = Rotations.getYaw(plan.hit()), pitch = Rotations.getPitch(plan.hit());
 
-            Runnable action = () -> use(slot, plan);
-            if (rotate.get()) Rotations.rotate(Rotations.getYaw(plan.hit()), Rotations.getPitch(plan.hit()), 25, action);
-            else action.run();
+            switch (rotMode.get()) {
+                case Server -> Rotations.rotate(yaw, pitch, 25, () -> use(slot, plan));
+                case Silent -> {
+                    sendRot(yaw, pitch);
+                    use(slot, plan);
+                }
+                case None -> use(slot, plan);
+            }
 
             cooldowns.put(entry.getKey().getUUID(), ticks);
             flashes.add(new Flash(plan.bounds(), ticks + 10));
         }
+
+        if (rotMode.get() == RotMode.Silent) sendRot(mc.player.getYRot(), mc.player.getXRot());
     }
 
     private boolean validTarget(Player p) {
@@ -285,6 +297,11 @@ public class LadderAntiPhase extends Module {
         return dest;
     }
 
+    private void sendRot(double yaw, double pitch) {
+        mc.player.connection.send(new ServerboundMovePlayerPacket.Rot(
+            (float) yaw, (float) pitch, mc.player.onGround(), mc.player.horizontalCollision));
+    }
+
     private void use(int slot, Plan plan) {
         boolean shift = sneak.get() && !mc.player.isShiftKeyDown();
         int prev = mc.player.getInventory().getSelectedSlot();
@@ -320,6 +337,6 @@ public class LadderAntiPhase extends Module {
 
     @Override
     public String getInfoString() {
-        return mode.get().name();
+        return mode.get().name() + " " + rotMode.get().name();
     }
 }

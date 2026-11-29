@@ -1,5 +1,6 @@
 package com.example.addon.modules;
 
+import com.example.addon.AddonTemplate;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
@@ -46,7 +47,7 @@ public class SwordGap extends Module {
     private boolean auraWasActive = false; // Tracks if we need to turn aura back on
 
     public SwordGap() {
-        super(Categories.Combat, "sword-gap", "Hold right click with a sword to switch to a gapple, release to switch back.");
+        super(AddonTemplate.CATEGORY, "sword-gap", "Hold right click with a sword to switch to a gapple, release to switch back.");
     }
 
     @Override

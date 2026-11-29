@@ -7,18 +7,30 @@ import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.player.ChatUtils;
 import meteordevelopment.orbit.EventHandler;
-import net.minecraft.network.protocol.game.ServerboundCommandSuggestionPacket;
+import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
+import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
 import net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket;
+import net.minecraft.network.protocol.game.ServerboundCommandSuggestionPacket;
 
 public class FastLatency extends Module {
+    private static final int ID = 1000;
+    private static final long TIMEOUT_MS = 1000L;
+
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
     private final Setting<Double> delay = sgGeneral.add(new DoubleSetting.Builder()
         .name("delay")
-        .description("The amount of milliseconds to wait before resolving your ping again.")
+        .description("Milliseconds between latency checks.")
         .defaultValue(100.0)
         .min(0.0)
         .sliderMax(1000.0)
+        .build()
+    );
+
+    private final Setting<Boolean> fastKeepAlive = sgGeneral.add(new BoolSetting.Builder()
+        .name("fast-keep-alive")
+        .description("Replies to keep-alive packets immediately instead of waiting for the main thread.")
+        .defaultValue(true)
         .build()
     );
 
@@ -31,7 +43,7 @@ public class FastLatency extends Module {
 
     private final Setting<Double> threshold = sgGeneral.add(new DoubleSetting.Builder()
         .name("threshold")
-        .description("The amount of milliseconds your ping has to increase by before notifying you.")
+        .description("Ping increase in milliseconds required to notify.")
         .defaultValue(30.0)
         .min(0.0)
         .sliderMax(1000.0)
@@ -39,51 +51,52 @@ public class FastLatency extends Module {
         .build()
     );
 
-    private long lastSentTime = 0L;
-    private long lastReceivedTime = 0L;
-    private long requestTime = 0L;
-    private int latency = 0;
+    private volatile long sentAt;
+    private volatile boolean pending;
+    private volatile int latency;
 
     public FastLatency() {
-        super(AddonTemplate.CATEGORY, "fast-latency", "Forces the server to update and resolve your ping much faster.");
+        super(AddonTemplate.CATEGORY, "fast-latency", "Measures round-trip latency and answers keep-alives instantly.");
     }
 
     @Override
     public void onActivate() {
+        pending = false;
         latency = 0;
-        lastSentTime = 0L;
-        lastReceivedTime = 0L;
-        requestTime = 0L;
+        sentAt = 0L;
     }
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
         if (mc.player == null || mc.getConnection() == null) return;
 
-        long currentTime = System.currentTimeMillis();
+        long now = System.nanoTime();
+        long elapsed = (now - sentAt) / 1_000_000L;
+        if (elapsed < (pending ? TIMEOUT_MS : delay.get().longValue())) return;
 
-        if (currentTime - lastReceivedTime >= 1000L && currentTime - lastSentTime >= delay.get().longValue()) {
-            mc.getConnection().send(new ServerboundCommandSuggestionPacket(1000, "/w "));
-            requestTime = currentTime;
-            lastSentTime = currentTime;
-        }
+        sentAt = now;
+        pending = true;
+        mc.getConnection().send(new ServerboundCommandSuggestionPacket(ID, "/w "));
     }
 
     @EventHandler
     private void onPacketReceive(PacketEvent.Receive event) {
-        if (event.packet instanceof ClientboundCommandSuggestionsPacket packet) {
-            // Fixed: Replaced standard .getId() with modern record accessor field .id() method call
-            if (packet.id() == 1000) {
-                int ping = (int) (System.currentTimeMillis() - requestTime);
+        if (mc.getConnection() == null) return;
 
-                if (spikeNotifier.get() && (ping - latency) > threshold.get().intValue()) {
-                    ChatUtils.info("Your ping has spiked to (highlight)%dms(default) from (highlight)%dms(default)!", ping, latency);
-                }
-
-                latency = ping;
-                lastReceivedTime = System.currentTimeMillis();
-            }
+        if (fastKeepAlive.get() && event.packet instanceof ClientboundKeepAlivePacket keepAlive) {
+            mc.getConnection().send(new ServerboundKeepAlivePacket(keepAlive.getId()));
+            event.cancel();
+            return;
         }
+        if (!(event.packet instanceof ClientboundCommandSuggestionsPacket packet) || packet.id() != ID || !pending) return;
+
+        int ping = (int) ((System.nanoTime() - sentAt) / 1_000_000L);
+        pending = false;
+
+        if (spikeNotifier.get() && latency > 0 && ping - latency > threshold.get()) {
+            ChatUtils.info("Your ping has spiked to (highlight)%dms(default) from (highlight)%dms(default)!", ping, latency);
+        }
+        latency = ping;
     }
 
     @Override
@@ -91,4 +104,3 @@ public class FastLatency extends Module {
         return latency + "ms";
     }
 }
-

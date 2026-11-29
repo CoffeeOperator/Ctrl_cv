@@ -1,7 +1,9 @@
 package com.example.addon;
 
 import com.example.addon.commands.CommandExample;
+import com.example.addon.commands.CfgCommand;
 import com.example.addon.hud.HudExample;
+import com.example.addon.hud.SoundCloudHud;
 import com.example.addon.modules.*;
 import com.mojang.logging.LogUtils;
 import meteordevelopment.meteorclient.addons.GithubRepo;
@@ -21,32 +23,25 @@ public class AddonTemplate extends MeteorAddon {
 
     // Updated: Changes your ClickGUI module tab name directly to your project name
     public static final Category CATEGORY = new Category("Ctrl_cv");
-    public static final HudGroup HUD_GROUP = new HudGroup("Ctrl_cv");
-
+    public static final HudGroup HUD_GROUP = new HudGroup("CTRL Hud");
     @Override
     public void onInitialize() {
         LOG.info("Initializing Ctrl_cv Addon Framework");
 
-        // Modules
-        // Fixed: Safely registers your new fixed HoleSnap module instance instead of the dead template holder
+
         Modules.get().add(new HoleSnap());
         Modules.get().add(new FastLatency());
         Modules.get().add(new SydneyAspectRatio());
         Modules.get().add(new TickShift());
-        Modules.get().add(new WebPhase());
         Modules.get().add(new FOVModifier());
         Modules.get().add(new ViewModel());
-        Modules.get().add(new NoRotate());
-        Modules.get().add(new PearlEscape());
+        Modules.get().add(new NoRotatePlus());
         Modules.get().add(new MioPhase());
-        Modules.get().add(new FastWeb());
         Modules.get().add(new HorseFly());
-        Modules.get().add(new LadderAntiPhase());
-        Modules.get().add(new MainHand());// Commands
+        Modules.get().add(new AutoTotPlus());// Commands
         Modules.get().add(new SpeedMinev1());
         Modules.get().add(new AutoMine());
         Modules.get().add(new FeetPlace());
-        Modules.get().add(new NetworkProtector());
         Modules.get().add(new SwordGap());
         Modules.get().add(new PistonCrystal());
         Modules.get().add(new HolePush());
@@ -56,9 +51,29 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new KillSay());
         Modules.get().add(new Blocker());
         Modules.get().add(new AutoCrystal());
+        Modules.get().add(new AntiDesync());
+        Modules.get().add(new AutoRegear());
+        Modules.get().add(new PacketRateLimit());
+        Modules.get().add(new AutoElytra());
+        Modules.get().add(new AutoWaspPlus());
+        Modules.get().add(new BetterAmbience());
+        Modules.get().add(new HeldItemESP());
+        Modules.get().add(new Skybox());
+        Modules.get().add(new KillEffects());
+        Modules.get().add(new SmarterStepPlus());
+        Modules.get().add(new AutoPotPlus());
+        Modules.get().add(new AuraPlus());
+        Modules.get().add(new CtrlCfgManager());
+        Modules.get().add(new AutoExpPlus());
+        Modules.get().add(new SoundCloudPlayer());
+
+        Commands.add(new CfgCommand());
         Commands.add(new CommandExample());
+
+
         // HUD
         Hud.get().register(HudExample.INFO);
+        Hud.get().register(SoundCloudHud.INFO);
     }
 
     @Override

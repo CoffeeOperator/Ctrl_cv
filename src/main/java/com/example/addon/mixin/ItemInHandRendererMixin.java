@@ -1,9 +1,11 @@
 package com.example.addon.mixin;
 
+import com.example.addon.modules.HeldItemESP;
 import com.example.addon.modules.ViewModel;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.vertex.PoseStack;
 import meteordevelopment.meteorclient.systems.modules.Modules;
@@ -14,7 +16,9 @@ import net.minecraft.client.renderer.ItemInHandRenderer;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemUseAnimation;
 import net.minecraft.world.item.Items;
@@ -92,15 +96,50 @@ public abstract class ItemInHandRendererMixin {
         player.yBobO = player.yBob = player.getYRot();
     }
 
-    @ModifyExpressionValue(method = "submitArmWithItem",
-        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/ItemStack;getUseAnimation()Lnet/minecraft/world/item/ItemUseAnimation;"))
-    private ItemUseAnimation viewModel$trident(ItemUseAnimation original, @Local(argsOnly = true) ItemStack stack) {
+    @ModifyExpressionValue(method = "applyEatTransform",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Mth;abs(F)F"))
+    private float viewModel$eatBob(float original) {
         ViewModel viewModel = Modules.get().get(ViewModel.class);
 
-        if (viewModel != null && viewModel.isActive() && viewModel.noTridentAnim.get() && stack.is(Items.TRIDENT)) {
-            return ItemUseAnimation.NONE;
+        if (viewModel != null && viewModel.isActive() && viewModel.eating.get() && !viewModel.eatBob.get()) {
+            return 0f;
         }
 
         return original;
+    }
+
+    @Inject(method = "applyEatTransform", at = @At("HEAD"), cancellable = true)
+    private void viewModel$eat(CallbackInfo ci) {
+        ViewModel viewModel = Modules.get().get(ViewModel.class);
+
+        if (viewModel != null && viewModel.isActive() && !viewModel.eating.get()) ci.cancel();
+    }
+
+
+
+    @WrapOperation(
+        method = "submitArmWithItem",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/client/renderer/ItemInHandRenderer;renderItem(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemDisplayContext;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V"
+        )
+    )
+    private void heldItemEsp$submit(ItemInHandRenderer self, LivingEntity entity, ItemStack stack, ItemDisplayContext context,
+                                    PoseStack pose, SubmitNodeCollector collector, int light, Operation<Void> original,
+                                    @Local(argsOnly = true) InteractionHand hand) {
+        original.call(self, entity, stack, context, pose, collector, light);
+
+        HeldItemESP esp = Modules.get().get(HeldItemESP.class);
+        if (esp == null || !esp.wants(hand)) return;
+
+        pose.pushPose();
+        original.call(self, entity, stack, context, pose, esp.queue(), esp.light(light));
+        pose.popPose();
+    }
+
+    @Inject(method = "submitHandsWithItems", at = @At("TAIL"))
+    private void heldItemEsp$flush(CallbackInfo ci) {
+        HeldItemESP esp = Modules.get().get(HeldItemESP.class);
+        if (esp != null) esp.flush();
     }
 }

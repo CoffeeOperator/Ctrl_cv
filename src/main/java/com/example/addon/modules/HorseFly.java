@@ -1,5 +1,6 @@
 package com.example.addon.modules;
 
+import com.example.addon.AddonTemplate;
 import com.example.addon.util.NaNInputState;
 import meteordevelopment.meteorclient.events.game.GameJoinedEvent;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
@@ -69,7 +70,7 @@ public class HorseFly extends Module {
     );
 
     public HorseFly() {
-        super(Categories.Movement, "horse-fly", "Fly horses.");
+        super(AddonTemplate.CATEGORY, "horse-fly", "Fly horses.");
     }
 
     @Override

@@ -1,11 +1,11 @@
 package com.example.addon.modules;
 
+import com.example.addon.AddonTemplate;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.friends.Friends;
-import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.entity.EntityUtils;
@@ -22,6 +22,8 @@ import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ClipContext;
@@ -39,13 +41,16 @@ import net.minecraft.world.phys.Vec3;
 import java.util.*;
 
 public class AutoMine extends Module {
-    public enum PushMode { Shulker, Piston }
+    public enum PushMode {Shulker, Piston}
 
     private enum Kind {
         Ender(false), Terrain(false), Self(false), Head(true), Fish(true), Feet(true), Burrow(true);
 
         final boolean player;
-        Kind(boolean player) { this.player = player; }
+
+        Kind(boolean player) {
+            this.player = player;
+        }
     }
 
     private static class Candidates {
@@ -67,12 +72,15 @@ public class AutoMine extends Module {
         }
     }
 
-    private record Pending(BlockPos pos, Direction dir, int due) {}
+    private record Pending(BlockPos pos, Direction dir, int due) {
+    }
 
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
+    private static final int GRACE = 20;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgTargets = settings.createGroup("Targets");
+    private final SettingGroup sgCrystal = settings.createGroup("Crystal");
     private final SettingGroup sgPush = settings.createGroup("Push");
     private final SettingGroup sgRender = settings.createGroup("Render");
 
@@ -99,6 +107,14 @@ public class AutoMine extends Module {
     private final Setting<Boolean> assistant = sgGeneral.add(new BoolSetting.Builder()
         .name("assistant").description("Leaves blocks you started mining by hand alone.")
         .defaultValue(false).build());
+
+    private final Setting<Boolean> pauseOnUse = sgGeneral.add(new BoolSetting.Builder()
+        .name("pause-on-use").description("Pauses while you eat, drink or use an item.")
+        .defaultValue(true).build());
+
+    private final Setting<Boolean> dynamicDelay = sgGeneral.add(new BoolSetting.Builder()
+        .name("dynamic-delay").description("Scales the extra-break delay by time since the last break.")
+        .defaultValue(true).build());
 
     private final Setting<Integer> extraDelay = sgGeneral.add(new IntSetting.Builder()
         .name("extra-break-delay").description("Ticks between the two blocks when SpeedMinev1 extra-break is on.")
@@ -188,6 +204,26 @@ public class AutoMine extends Module {
         .name("down-priority").description("Mines down without checking the surround floor.")
         .defaultValue(false).visible(() -> self.get() && down.get()).build());
 
+    private final Setting<Boolean> civ = sgCrystal.add(new BoolSetting.Builder()
+        .name("civ").description("Targets holed players: crystals the head block right before it breaks, then detonates.")
+        .defaultValue(true).build());
+
+    private final Setting<Boolean> civPlace = sgCrystal.add(new BoolSetting.Builder()
+        .name("civ-place").description("Places obsidian above a holed target's head if missing.")
+        .defaultValue(false).visible(civ::get).build());
+
+    private final Setting<Boolean> surroundCrystal = sgCrystal.add(new BoolSetting.Builder()
+        .name("surround-crystal").description("Places a crystal beside a surround block right before it breaks, then detonates.")
+        .defaultValue(true).build());
+
+    private final Setting<Boolean> surroundPost = sgCrystal.add(new BoolSetting.Builder()
+        .name("surround-post-crystal").description("If no crystal went out before the break, crystals the opened spot after it.")
+        .defaultValue(true).visible(surroundCrystal::get).build());
+
+    private final Setting<Double> minSelfDistance = sgCrystal.add(new DoubleSetting.Builder()
+        .name("min-self-distance").description("Won't place crystals closer to you than this.")
+        .defaultValue(3.0).range(0, 6).sliderRange(0, 6).build());
+
     private final Setting<Boolean> crystalSync = sgPush.add(new BoolSetting.Builder()
         .name("crystal-sync").description("Hands the broken surround spot to AutoCrystal instead of pushing the target.")
         .defaultValue(true).build());
@@ -226,11 +262,11 @@ public class AutoMine extends Module {
     private SpeedMinev1 speedMine;
     private Player target;
     private Kind primaryKind;
-    private BlockPos primaryPos, secondaryPos, recentSelf;
-    private int ticks, cooldown, pistonStage, primaryPriority, recentSelfTick, recentSelfPriority;
+    private BlockPos primaryPos, secondaryPos, recentSelf, crystalBase, crystalGate;
+    private int ticks, cooldown, pistonStage, primaryPriority, recentSelfTick, recentSelfPriority, crystalTick, startTick, lastBreakTick;
 
     public AutoMine() {
-        super(Categories.Combat, "auto-mine", "Priority-based miner for enemy surrounds, burrows, traps, your own escape blocks and obsidian farming.");
+        super(AddonTemplate.CATEGORY, "automine", "Priority-based miner for enemy surrounds, burrows, traps, your own escape blocks and obsidian farming.");
     }
 
     @Override
@@ -238,8 +274,9 @@ public class AutoMine extends Module {
         pending.clear();
         target = null;
         primaryKind = null;
-        primaryPos = secondaryPos = recentSelf = null;
-        ticks = cooldown = pistonStage = primaryPriority = recentSelfTick = recentSelfPriority = 0;
+        primaryPos = secondaryPos = recentSelf = crystalBase = crystalGate = null;
+        ticks = cooldown = pistonStage = primaryPriority = recentSelfTick = recentSelfPriority = startTick = 0;
+        lastBreakTick = -100;
     }
 
     @Override
@@ -247,6 +284,7 @@ public class AutoMine extends Module {
         SpeedMinev1 sm = Modules.get().get(SpeedMinev1.class);
         if (sm != null) {
             speedMine = sm;
+            sm.beforeStop = null;
             drop();
         } else {
             pending.clear();
@@ -269,6 +307,7 @@ public class AutoMine extends Module {
         if (mc.player == null || mc.level == null) return;
 
         ticks++;
+        detonate();
 
         speedMine = Modules.get().get(SpeedMinev1.class);
         if (speedMine == null) {
@@ -276,6 +315,10 @@ public class AutoMine extends Module {
             toggle();
             return;
         }
+        speedMine.beforeStop = this::onBeforeStop;
+
+        if (!speedMine.isActive()) return;
+        if (pauseOnUse.get() && mc.player.isUsingItem()) return;
 
         if (!pending.isEmpty()) {
             runPending();
@@ -294,10 +337,17 @@ public class AutoMine extends Module {
         Candidates c = collect(t);
 
         BlockPos primary = c.primary != null ? c.primary : c.secondary;
+        boolean fresh = ticks - startTick <= GRACE;
         boolean active = primaryPos != null && !air(primaryPos);
 
+        if (active && !fresh && !mining(primaryPos)) {
+            release();
+            active = false;
+        }
+
         if (active) {
-            boolean stale = primaryKind.player && (!c.offered.contains(primaryPos) || !valid(target));
+            boolean stale = !canMine(primaryPos)
+                || (primaryKind.player && (!c.offered.contains(primaryPos) || !valid(target)));
             boolean outranked = c.priority > primaryPriority || c.priority >= 1500;
 
             if (!stale && !outranked) return;
@@ -313,7 +363,7 @@ public class AutoMine extends Module {
         BlockPos secondary = c.primary != null ? c.secondary : null;
         if (!speedMine.isExtraBreak() || (secondary != null && secondary.equals(primary))) secondary = null;
 
-        if (primary.equals(primaryPos) && Objects.equals(secondary, secondaryPos)) return;
+        if (primary.equals(primaryPos) && Objects.equals(secondary, secondaryPos) && (fresh || mining(primary))) return;
 
         Direction dir = direction(primary);
         if (dir == null) return;
@@ -328,27 +378,45 @@ public class AutoMine extends Module {
         secondaryPos = secondary;
         primaryKind = c.kind;
         primaryPriority = c.priority;
+        startTick = ticks;
 
-        if (!speedMine.isActive()) speedMine.toggle();
         if (c.kind == Kind.Feet) placeSupport(primary);
 
-        if (secondary != null) schedule(secondary, secDir, 0);
-        schedule(primary, dir, secondary != null ? extraDelay.get() : 0);
+        if (secondary != null) {
+            int secDelay = secondaryDelay();
+            schedule(secondary, secDir, secDelay);
+            schedule(primary, dir, secDelay + extraDelay.get());
+        } else {
+            schedule(primary, dir, 0);
+        }
 
         if (chatInfo.get()) info("Mining " + c.kind.name().toLowerCase() + " block.");
     }
 
+    private int secondaryDelay() {
+        if (!dynamicDelay.get()) return 0;
+
+        float elapsed = Mth.clamp((ticks - lastBreakTick) * 50f / 300f, 0f, 1f);
+        return (int) Math.ceil((1f - elapsed) * 6f + 1.5f);
+    }
+
     private boolean handleBroken() {
         if (secondaryPos != null && air(secondaryPos)) {
+            lastBreakTick = ticks;
             speedMine.removeTarget(secondaryPos);
             secondaryPos = null;
         }
 
         if (primaryPos == null || !air(primaryPos)) return false;
 
+        lastBreakTick = ticks;
         Kind kind = primaryKind;
 
         if (kind == Kind.Feet && valid(target)) {
+            if (crystalBase != null || (surroundCrystal.get() && surroundPost.get() && placeCrystal(primaryPos.below(), null))) {
+                finishCycle();
+                return true;
+            }
             push();
             return true;
         }
@@ -379,7 +447,7 @@ public class AutoMine extends Module {
             if (burrow.get()) burrow(c, t);
             if (fish.get()) fish(c, t);
             if (feet.get()) feet(c, t);
-            if (head.get()) head(c, t);
+            if (head.get() || civ.get()) head(c, t);
         }
 
         if (self.get()) self(c, t);
@@ -479,7 +547,7 @@ public class AutoMine extends Module {
     }
 
     private void fish(Candidates c, Player t) {
-        Set<BlockPos> cells = cells(t);
+        Set<BlockPos> cells = cellsOf(t);
         if (cells.size() != 1) return;
 
         BlockPos pos = cells.iterator().next();
@@ -493,7 +561,7 @@ public class AutoMine extends Module {
     }
 
     private void feet(Candidates c, Player t) {
-        Set<BlockPos> cells = cells(t);
+        Set<BlockPos> cells = cellsOf(t);
         BlockPos city = EntityUtils.getCityBlock(t);
         List<BlockPos> list = new ArrayList<>();
         Vec3 eye = mc.player.getEyePosition();
@@ -516,12 +584,16 @@ public class AutoMine extends Module {
     private void head(Candidates c, Player t) {
         if (t.getBbHeight() < 1.0f && !inCrawl.get()) return;
 
+        boolean holed = civ.get() && inHole(t);
+        if (!head.get() && !holed) return;
+        if (civ.get()) placeCivBlock(t);
+
         int h = (int) Math.ceil(t.getBbHeight());
         Vec3 eye = mc.player.getEyePosition();
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
 
-        for (BlockPos cell : cells(t)) {
+        for (BlockPos cell : cellsOf(t)) {
             BlockPos pos = cell.above(h);
             if (!canMine(pos) || ignored(state(pos))) continue;
 
@@ -532,7 +604,7 @@ public class AutoMine extends Module {
             }
         }
 
-        if (best != null) c.offer(trapOverride.get() ? 650 : 300, Kind.Head, best, null);
+        if (best != null) c.offer(trapOverride.get() || holed ? 650 : 300, Kind.Head, best, null);
     }
 
     private void self(Candidates c, Player t) {
@@ -635,10 +707,6 @@ public class AutoMine extends Module {
 
     private boolean valid(Player p) {
         return p != null && p.isAlive() && !p.isRemoved() && p.distanceTo(mc.player) <= targetRange.get() + 2;
-    }
-
-    private Set<BlockPos> cells(Player p) {
-        return cellsOf(p);
     }
 
     private Set<BlockPos> cellsOf(Player p) {
@@ -758,6 +826,113 @@ public class AutoMine extends Module {
         }
 
         return null;
+    }
+
+    private void onBeforeStop(BlockPos pos) {
+        if (crystalBase != null || !pos.equals(primaryPos) || !valid(target)) return;
+
+        if (civ.get() && primaryKind == Kind.Head && inHole(target)) {
+            placeCrystal(pos, pos);
+        } else if (surroundCrystal.get() && primaryKind == Kind.Feet) {
+            BlockPos at = sideCrystalSpot(pos, target);
+            if (at != null) placeCrystal(at.below(), pos);
+        }
+    }
+
+    private BlockPos sideCrystalSpot(BlockPos mined, Player t) {
+        Set<BlockPos> cells = cellsOf(t);
+        Vec3 tc = t.position();
+        BlockPos best = null;
+        double bestDist = -1;
+
+        for (Direction d : HORIZONTAL) {
+            BlockPos at = mined.relative(d);
+            if (cells.contains(at) || !air(at) || !air(at.above()) || !baseOk(at.below())) continue;
+            if (!crystalReachable(at)) continue;
+
+            double dist = tc.distanceToSqr(Vec3.atCenterOf(at));
+            if (dist > bestDist) {
+                bestDist = dist;
+                best = at;
+            }
+        }
+
+        return best;
+    }
+
+    private boolean baseOk(BlockPos base) {
+        BlockState bs = state(base);
+        return bs.is(Blocks.OBSIDIAN) || bs.is(Blocks.BEDROCK);
+    }
+
+    private boolean crystalReachable(BlockPos at) {
+        Vec3 center = Vec3.atBottomCenterOf(at);
+        return mc.player.getEyePosition().distanceTo(center) <= mc.player.blockInteractionRange()
+            && mc.player.position().distanceTo(center) >= minSelfDistance.get();
+    }
+
+    private boolean inHole(Player p) {
+        Set<BlockPos> cells = cellsOf(p);
+        if (cells.size() != 1) return false;
+
+        for (BlockPos n : ring(cells, false)) if (ignored(state(n))) return false;
+        return true;
+    }
+
+    private void placeCivBlock(Player t) {
+        if (!civPlace.get() || !inHole(t)) return;
+
+        BlockPos pos = cellsOf(t).iterator().next().above((int) Math.ceil(t.getBbHeight()));
+        if (!state(pos).canBeReplaced() || !air(pos.above())) return;
+
+        FindItemResult obby = InvUtils.findInHotbar(Items.OBSIDIAN);
+        if (obby.found()) BlockUtils.place(pos, obby, rotate.get(), 0, true);
+    }
+
+    private boolean placeCrystal(BlockPos base, BlockPos gate) {
+        if (!baseOk(base)) return false;
+
+        BlockPos at = base.above();
+        if (!air(at) || !crystalReachable(at)) return false;
+
+        AABB box = new AABB(at.getX(), at.getY(), at.getZ(), at.getX() + 1, at.getY() + 2, at.getZ() + 1);
+        if (!mc.level.getEntities((Entity) null, box).isEmpty()) return false;
+
+        boolean off = mc.player.getOffhandItem().is(Items.END_CRYSTAL);
+        FindItemResult fir = InvUtils.findInHotbar(Items.END_CRYSTAL);
+        if (!off && !fir.found()) return false;
+
+        int selected = mc.player.getInventory().getSelectedSlot();
+        boolean swap = !off && fir.slot() != selected;
+
+        if (swap) mc.player.connection.send(new ServerboundSetCarriedItemPacket(fir.slot()));
+        mc.player.connection.send(new ServerboundUseItemOnPacket(
+            off ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND,
+            new BlockHitResult(new Vec3(at.getX() + 0.5, at.getY(), at.getZ() + 0.5), Direction.UP, base, false), 0));
+        if (swap) mc.player.connection.send(new ServerboundSetCarriedItemPacket(selected));
+
+        crystalBase = base;
+        crystalGate = gate;
+        crystalTick = ticks;
+        return true;
+    }
+
+    private void detonate() {
+        if (crystalBase == null) return;
+
+        if (ticks - crystalTick > 10) {
+            crystalBase = crystalGate = null;
+            return;
+        }
+
+        if (crystalGate != null && !air(crystalGate)) return;
+
+        for (EndCrystal c : mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(crystalBase.above()))) {
+            mc.gameMode.attack(mc.player, c);
+            mc.player.swing(InteractionHand.MAIN_HAND);
+            crystalBase = crystalGate = null;
+            return;
+        }
     }
 
     private void push() {

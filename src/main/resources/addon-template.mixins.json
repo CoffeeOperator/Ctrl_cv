@@ -6,7 +6,9 @@
   "client": [
     "ExampleMixin",
     "GameRendererMixin",
-    "ItemInHandRendererMixin"
+    "ItemInHandRendererMixin",
+    "LevelRendererAccessor",
+    "SubmitNodeStorageAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

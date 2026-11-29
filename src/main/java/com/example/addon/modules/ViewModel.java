@@ -6,9 +6,9 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.settings.DoubleSetting;
+import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.settings.SettingGroup;
-import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.world.InteractionHand;
@@ -19,9 +19,6 @@ public class ViewModel extends Module {
     private final SettingGroup sgMain = settings.createGroup("Main Hand");
     private final SettingGroup sgOff = settings.createGroup("Off Hand");
     private final SettingGroup sgSwing = settings.createGroup("Swing");
-
-    // ViewModel.java: add imports for IntSetting, then these settings
-
     private final SettingGroup sgMisc = settings.createGroup("Misc");
 
     public final Setting<Boolean> eating = sgMisc.add(new BoolSetting.Builder()
@@ -51,6 +48,15 @@ public class ViewModel extends Module {
     public final Setting<Boolean> instantSwap = sgGeneral.add(new BoolSetting.Builder()
         .name("instant-swap").description("Skips the equip animation when switching items.")
         .defaultValue(false).build());
+
+    // ViewModel: add under the other Misc settings
+    public final Setting<Boolean> eatBob = sgMisc.add(new BoolSetting.Builder()
+        .name("eat-bob").description("Bobs the item up and down while eating. Off keeps it steady but still moves it to the mouth.")
+        .defaultValue(true).visible(eating::get).build());
+
+    private final Setting<Double> swingSpeed = sgSwing.add(new DoubleSetting.Builder()
+        .name("swing-speed").description("Hand swing speed. Low is slow, high is fast.")
+        .defaultValue(1.0).range(0.1, 5).sliderRange(0.1, 5).build());
 
     private final Setting<Boolean> swingOverride = sgSwing.add(new BoolSetting.Builder()
         .name("swing-override").description("Overrides swing progress per hand.")
@@ -92,6 +98,10 @@ public class ViewModel extends Module {
 
         float base = staticSwing.get() ? 0f : original;
         return Math.max(base, h.swingAmount.get().floatValue());
+    }
+
+    public int swingDuration(int original) {
+        return Math.max(1, Math.round(original / swingSpeed.get().floatValue()));
     }
 
     private class HandSettings {
