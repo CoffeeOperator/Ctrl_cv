@@ -1,19 +1,10 @@
-### Still undergoing changes! all the code seen was written by AI and some modules are broke and just not working 
+## All I need is 3 keys, Ctrl C and V
 
-# Ctrl_CV 
+ctrl_cv is an open source crystal pvp addon for meteor client on 26.2. basically all the core pvp modules pasted into one addon so you don't need some sketchy closed source client.
 
-A 26.2 Crystal PVP Focused Addon for Meteor Client.
+it's open source because pvp clients have a history of devs ratting people, session logging them, even extorting them, and you shouldn't have to risk that just to use a decent client.
 
-### Anti-Cope
+the modules are ai ports, but they're actually made to work with the logic intact, not some half-baked paste. i have and am still spending lots of time making things work better than getting a job or girlfriend.
 
-This Addon aims to paste core pvp modules 
+code is still being written and tested, so don't expect everything to work right away. If there's any bugs don't be shy to open a report it's on 26.2 because that's the latest version, and a 1.21.11 version is coming later.
 
-# Open Source
-
-#### This Addon Contains Code from other Free Clients, and all Modules were ported by AI
-
-## Code is still being written and tested so dont expect everything to work out the bat
-
-## Why 26.2? 
-
-Cause its the latest minecraft version. I do plan on putting a out a version for 1.21.11 aswell
