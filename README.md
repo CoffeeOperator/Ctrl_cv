@@ -1,6 +1,6 @@
 ## All I need is 3 keys, Ctrl C and V
 
-<img width="64" height="64" alt="Ctrl_cv" src="https://github.com/user-attachments/assets/64ce6489-0d4b-4acd-ada3-2266df30ac1c" />
+<img width="1440" height="1440" alt="Ctrl + cv" src="https://github.com/user-attachments/assets/af313af8-eae2-4bda-914c-99e252830743" />
 
 ctrl_cv is an open source crystal pvp addon for meteor client on 26.2. basically all core pvp modules pasted into one addon so you don't need some sketchy closed source client.
 
