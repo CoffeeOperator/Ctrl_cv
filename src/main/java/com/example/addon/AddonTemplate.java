@@ -13,7 +13,6 @@ import meteordevelopment.meteorclient.systems.hud.Hud;
 import meteordevelopment.meteorclient.systems.hud.HudGroup;
 import meteordevelopment.meteorclient.systems.modules.Category;
 import meteordevelopment.meteorclient.systems.modules.Modules;
-import meteordevelopment.meteorclient.systems.modules.player.NoRotate;
 import org.slf4j.Logger;
 import com.example.addon.modules.LadderAntiPhase;
 import com.example.addon.modules.SpeedMinev1;
@@ -57,7 +56,7 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new AutoElytra());
         Modules.get().add(new AutoWaspPlus());
         Modules.get().add(new BetterAmbience());
-        Modules.get().add(new HeldItemESP());
+        //Modules.get().add(new HeldItemESP());
         Modules.get().add(new Skybox());
         Modules.get().add(new KillEffects());
         Modules.get().add(new SmarterStepPlus());
@@ -66,6 +65,21 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new CtrlCfgManager());
         Modules.get().add(new AutoExpPlus());
         Modules.get().add(new SoundCloudPlayer());
+        Modules.get().add(new FastStash());
+        Modules.get().add(new BetterChams());
+        Modules.get().add(new ChorusPlus());
+        Modules.get().add(new FakePlayerPlus());
+        Modules.get().add(new NoInteractPlus());
+        Modules.get().add(new ChatTranslator());
+        Modules.get().add(new HitParticles());
+        Modules.get().add(new AutoTrapPlus());
+        Modules.get().add(new WorldTweaks());
+        Modules.get().add(new Animations());
+        Modules.get().add(new BreakIndicators());
+        Modules.get().add(new BetterNameTags());
+        Modules.get().add(new AutoRespawn());
+        Modules.get().add(new AntiTrap());
+        Modules.get().add(new TpsSync());
 
         Commands.add(new CfgCommand());
         Commands.add(new CommandExample());

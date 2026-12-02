@@ -1,9 +1,7 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
-import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.GpuFormat;
-import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.PrimitiveTopology;
 import com.mojang.blaze3d.pipeline.BindGroupLayout;
 import com.mojang.blaze3d.pipeline.BlendFunction;
@@ -11,11 +9,11 @@ import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.DepthStencilState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.shaders.UniformType;
+import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.renderer.*;
 import meteordevelopment.meteorclient.settings.*;
-import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
@@ -50,7 +48,7 @@ public class Skybox extends Module {
     private final SettingGroup sg = settings.getDefaultGroup();
 
     private final Setting<String> image = sg.add(new StringSetting.Builder()
-        .name("image").description("Equirectangular png/gif/jpg path.").defaultValue("")
+        .name("image").description("Full path to an equirectangular png/gif/jpg.").defaultValue("")
         .onChanged(this::load).build());
     private final Setting<Integer> fps = sg.add(new IntSetting.Builder()
         .name("gif-fps").description("Gif playback speed.").defaultValue(12).range(1, 60).sliderRange(1, 60).build());
@@ -58,6 +56,9 @@ public class Skybox extends Module {
         .name("spin").description("Rotation in degrees per second.").defaultValue(0).range(-90, 90).sliderRange(-30, 30).build());
     private final Setting<SettingColor> tint = sg.add(new ColorSetting.Builder()
         .name("tint").description("Color and opacity multiplier.").defaultValue(new SettingColor(255, 255, 255, 255)).build());
+    private final Setting<Boolean> relative = sg.add(new BoolSetting.Builder()
+        .name("camera-relative").description("Build the sphere around the origin instead of the camera position. Try toggling this if the sky is missing or jittery.")
+        .defaultValue(false).build());
 
     private final MeshBuilder mesh = new MeshBuilder(
         DefaultVertexFormat.POSITION_TEX_COLOR,
@@ -76,6 +77,10 @@ public class Skybox extends Module {
 
     @Override
     public void onActivate() {
+        if (image.get() == null || image.get().isBlank()) {
+            warning("Set the 'image' setting to the full path of a png/gif/jpg first.");
+            return;
+        }
         load(image.get());
     }
 
@@ -94,12 +99,29 @@ public class Skybox extends Module {
     private void load(String path) {
         free();
         if (!isActive() || path == null || path.isBlank()) return;
-        try (ImageInputStream in = ImageIO.createImageInputStream(new File(path))) {
+
+        File file = new File(path.trim());
+        if (!file.isFile()) {
+            error("File not found: %s", file.getAbsolutePath());
+            return;
+        }
+
+        ImageReader r = null;
+        try (ImageInputStream in = ImageIO.createImageInputStream(file)) {
             Iterator<ImageReader> it = ImageIO.getImageReaders(in);
-            if (!it.hasNext()) return;
-            ImageReader r = it.next();
+            if (!it.hasNext()) {
+                error("Unsupported image format. Use png, gif or jpg.");
+                return;
+            }
+
+            r = it.next();
             r.setInput(in);
             int n = r.getNumImages(true);
+            if (n < 1) {
+                error("The image has no frames.");
+                return;
+            }
+
             byte[][] out = new byte[n][];
             BufferedImage canvas = null;
             Graphics2D g = null;
@@ -113,13 +135,17 @@ public class Skybox extends Module {
                 out[i] = rgba(canvas);
             }
             g.dispose();
+
             tex = new Texture(canvas.getWidth(), canvas.getHeight(), GpuFormat.RGBA8_UNORM, FilterMode.LINEAR, FilterMode.LINEAR);
             tex.upload(out[0]);
             frames = out;
             current = 0;
+            info("Loaded %dx%d, %d frame(s).", canvas.getWidth(), canvas.getHeight(), n);
         } catch (Exception e) {
             error("Failed to load image: %s", e.getMessage());
             free();
+        } finally {
+            if (r != null) r.dispose();
         }
     }
 
@@ -148,6 +174,9 @@ public class Skybox extends Module {
         }
 
         Vec3 cam = mc.gameRenderer.mainCamera().position();
+        double ox = relative.get() ? 0 : cam.x;
+        double oy = relative.get() ? 0 : cam.y;
+        double oz = relative.get() ? 0 : cam.z;
         double offset = Math.toRadians(spin.get() * t);
         var c = tint.get();
 
@@ -157,7 +186,7 @@ public class Skybox extends Module {
             double sy = Math.cos(theta), sr = Math.sin(theta);
             for (int j = 0; j <= SLICES; j++) {
                 double phi = 2 * Math.PI * j / SLICES + offset;
-                grid[i][j] = mesh.vec3(cam.x + sr * Math.cos(phi) * RADIUS, cam.y + sy * RADIUS, cam.z + sr * Math.sin(phi) * RADIUS)
+                grid[i][j] = mesh.vec3(ox + sr * Math.cos(phi) * RADIUS, oy + sy * RADIUS, oz + sr * Math.sin(phi) * RADIUS)
                     .vec2((double) j / SLICES, (double) i / STACKS)
                     .color(c)
                     .next();
@@ -177,5 +206,3 @@ public class Skybox extends Module {
             .end();
     }
 }
-
-

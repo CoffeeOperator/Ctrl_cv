@@ -57,6 +57,9 @@ public class AutoMine extends Module {
         int priority = -1;
         Kind kind;
         BlockPos primary, secondary;
+        int altPriority = -1;
+        Kind altKind;
+        BlockPos altPos;
         final Set<BlockPos> offered = new HashSet<>();
 
         void offer(int priority, Kind kind, BlockPos primary, BlockPos secondary) {
@@ -69,6 +72,12 @@ public class AutoMine extends Module {
                 this.primary = primary;
                 this.secondary = secondary;
             }
+
+            if (kind.player && priority > altPriority) {
+                altPriority = priority;
+                altKind = kind;
+                altPos = primary != null ? primary : secondary;
+            }
         }
     }
 
@@ -77,6 +86,7 @@ public class AutoMine extends Module {
 
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
     private static final int GRACE = 20;
+    private static final int TRAP_PRIORITY = 1400;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgTargets = settings.createGroup("Targets");
@@ -180,6 +190,14 @@ public class AutoMine extends Module {
         .name("self").description("Mines your own overhead, face or floor blocks to escape traps.")
         .defaultValue(true).build());
 
+    private final Setting<Boolean> untrap = sgTargets.add(new BoolSetting.Builder()
+        .name("untrap").description("When trapped (block overhead, no open side), mines the trapping block before anything else. Works without a target and ignores cooldown and only-crawl.")
+        .defaultValue(true).visible(self::get).build());
+
+    private final Setting<Boolean> untrapDouble = sgTargets.add(new BoolSetting.Builder()
+        .name("untrap-double").description("Needs SpeedMinev1 extra-break. Mines the trapping block and the best target block at the same time.")
+        .defaultValue(false).visible(() -> self.get() && untrap.get()).build());
+
     private final Setting<Boolean> face = sgTargets.add(new BoolSetting.Builder()
         .name("face").description("Mines a resistant block at your eye level.")
         .defaultValue(false).visible(self::get).build());
@@ -261,9 +279,10 @@ public class AutoMine extends Module {
     private final List<Pending> pending = new ArrayList<>();
     private SpeedMinev1 speedMine;
     private Player target;
-    private Kind primaryKind;
+    private Kind primaryKind, secondaryKind;
     private BlockPos primaryPos, secondaryPos, recentSelf, crystalBase, crystalGate;
-    private int ticks, cooldown, pistonStage, primaryPriority, recentSelfTick, recentSelfPriority, crystalTick, startTick, lastBreakTick;
+    private boolean trapped;
+    private int ticks, cooldown, pistonStage, primaryPriority, secondaryPriority, recentSelfTick, recentSelfPriority, crystalTick, startTick, lastBreakTick;
 
     public AutoMine() {
         super(AddonTemplate.CATEGORY, "automine", "Priority-based miner for enemy surrounds, burrows, traps, your own escape blocks and obsidian farming.");
@@ -273,9 +292,10 @@ public class AutoMine extends Module {
     public void onActivate() {
         pending.clear();
         target = null;
-        primaryKind = null;
+        primaryKind = secondaryKind = null;
         primaryPos = secondaryPos = recentSelf = crystalBase = crystalGate = null;
-        ticks = cooldown = pistonStage = primaryPriority = recentSelfTick = recentSelfPriority = startTick = 0;
+        trapped = false;
+        ticks = cooldown = pistonStage = primaryPriority = secondaryPriority = recentSelfTick = recentSelfPriority = startTick = 0;
         lastBreakTick = -100;
     }
 
@@ -290,7 +310,7 @@ public class AutoMine extends Module {
             pending.clear();
             target = null;
             primaryPos = secondaryPos = null;
-            primaryKind = null;
+            primaryKind = secondaryKind = null;
         }
     }
 
@@ -320,6 +340,8 @@ public class AutoMine extends Module {
         if (!speedMine.isActive()) return;
         if (pauseOnUse.get() && mc.player.isUsingItem()) return;
 
+        trapped = self.get() && untrap.get() && isTrapped();
+
         if (!pending.isEmpty()) {
             runPending();
             return;
@@ -327,7 +349,7 @@ public class AutoMine extends Module {
 
         if (cooldown > 0) {
             cooldown--;
-            return;
+            if (!trapped) return;
         }
 
         if (handleBroken()) return;
@@ -363,6 +385,19 @@ public class AutoMine extends Module {
         BlockPos secondary = c.primary != null ? c.secondary : null;
         if (!speedMine.isExtraBreak() || (secondary != null && secondary.equals(primary))) secondary = null;
 
+        Kind secKind = c.kind;
+        int secPriority = c.priority;
+
+        if (untrapDouble.get() && speedMine.isExtraBreak() && c.kind == Kind.Self && c.priority == TRAP_PRIORITY && c.altPos != null) {
+            boolean keep = secondaryPos != null && secondaryKind != null && secondaryKind.player
+                && c.offered.contains(secondaryPos) && !air(secondaryPos) && canMine(secondaryPos);
+
+            secondary = keep ? secondaryPos : c.altPos;
+            secKind = keep ? secondaryKind : c.altKind;
+            secPriority = keep ? secondaryPriority : c.altPriority;
+            if (secondary.equals(primary)) secondary = null;
+        }
+
         if (primary.equals(primaryPos) && Objects.equals(secondary, secondaryPos) && (fresh || mining(primary))) return;
 
         Direction dir = direction(primary);
@@ -373,9 +408,11 @@ public class AutoMine extends Module {
 
         release();
 
-        target = c.kind.player ? t : null;
+        target = (c.kind.player || (secondary != null && secKind.player)) ? t : null;
         primaryPos = primary;
         secondaryPos = secondary;
+        secondaryKind = secondary == null ? null : secKind;
+        secondaryPriority = secondary == null ? 0 : secPriority;
         primaryKind = c.kind;
         primaryPriority = c.priority;
         startTick = ticks;
@@ -405,12 +442,24 @@ public class AutoMine extends Module {
             lastBreakTick = ticks;
             speedMine.removeTarget(secondaryPos);
             secondaryPos = null;
+            secondaryKind = null;
         }
 
         if (primaryPos == null || !air(primaryPos)) return false;
 
         lastBreakTick = ticks;
         Kind kind = primaryKind;
+
+        if (kind == Kind.Self && secondaryPos != null && secondaryKind != null && secondaryKind.player && valid(target)) {
+            speedMine.removeTarget(primaryPos);
+            primaryPos = secondaryPos;
+            primaryKind = secondaryKind;
+            primaryPriority = secondaryPriority;
+            secondaryPos = null;
+            secondaryKind = null;
+            startTick = ticks;
+            return true;
+        }
 
         if (kind == Kind.Feet && valid(target)) {
             if (crystalBase != null || (surroundCrystal.get() && surroundPost.get() && placeCrystal(primaryPos.below(), null))) {
@@ -609,7 +658,7 @@ public class AutoMine extends Module {
 
     private void self(Candidates c, Player t) {
         BlockPos faceBlock = faceCandidate();
-        if (t == null && faceBlock == null) return;
+        if (t == null && faceBlock == null && !trapped) return;
         if (mc.player.isFallFlying()) return;
 
         if (instant.get() && recentSelf != null && ticks - recentSelfTick <= 3) {
@@ -617,13 +666,14 @@ public class AutoMine extends Module {
         }
 
         boolean low = lowProfile();
-        if (onlyCrawl.get() && !low && faceBlock == null) return;
+        if (onlyCrawl.get() && !low && faceBlock == null && !trapped) return;
 
         BlockPos candidate = selfCandidate(faceBlock, low);
         if (candidate == null) return;
 
         int priority = !low && faceBlock == null ? 100 : 1500;
         if (tryCrawl.get() && !low && candidate.getY() == Math.round(mc.player.getY())) priority = 1000;
+        if (trapped) priority = Math.max(priority, TRAP_PRIORITY);
 
         c.offer(priority, Kind.Self, candidate, null);
         recentSelf = candidate;
@@ -644,10 +694,40 @@ public class AutoMine extends Module {
         return eye;
     }
 
+    private BlockPos overheadPos() {
+        return BlockPos.containing(mc.player.position().add(0, mc.player.getBbHeight() - 0.001, 0)).above();
+    }
+
+    private boolean isTrapped() {
+        if (mc.player.isFallFlying() || mc.player.isCreative() || mc.player.isSpectator()) return false;
+
+        BlockPos overhead = overheadPos();
+        BlockState o = state(overhead);
+        if (ignored(o) || o.getCollisionShape(mc.level, overhead).isEmpty() || !canMine(overhead)) return false;
+
+        int h = Math.max(1, (int) Math.ceil(mc.player.getBbHeight()));
+
+        for (BlockPos n : ring(cellsOf(mc.player), false)) {
+            boolean open = true;
+
+            for (int dy = 0; dy < h; dy++) {
+                BlockPos p = n.above(dy);
+                if (!state(p).getCollisionShape(mc.level, p).isEmpty()) {
+                    open = false;
+                    break;
+                }
+            }
+
+            if (open) return false;
+        }
+
+        return true;
+    }
+
     private BlockPos selfCandidate(BlockPos faceBlock, boolean low) {
         BlockPos base = mc.player.blockPosition();
         BlockPos below = base.below();
-        BlockPos overhead = BlockPos.containing(mc.player.position().add(0, mc.player.getBbHeight() - 0.001, 0)).above();
+        BlockPos overhead = overheadPos();
 
         if (tryCrawl.get() && !low && canMine(base) && (mining(base) || groundedResistant(overhead.below()))) return base;
 
@@ -1052,7 +1132,8 @@ public class AutoMine extends Module {
         if (secondaryPos != null) speedMine.removeTarget(secondaryPos);
 
         primaryPos = secondaryPos = null;
-        primaryKind = null;
+        primaryKind = secondaryKind = null;
+        secondaryPriority = 0;
         pistonStage = 0;
     }
 

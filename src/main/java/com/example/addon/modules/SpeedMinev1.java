@@ -23,6 +23,7 @@ import meteordevelopment.meteorclient.utils.world.TickRate;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
@@ -37,13 +38,21 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 
 public class SpeedMinev1 extends Module {
-    public enum SwapMode { None, Normal, Silent }
-    public enum RenderStyle { Grow, Static }
-    public enum FilterMode { Off, Whitelist, Blacklist }
-    public enum RebreakMode { Fast, Instant }
+    public enum SwapMode {None, Normal, Silent}
+
+    public enum RenderStyle {Grow, Static}
+
+    public enum FilterMode {Off, Whitelist, Blacklist}
+
+    public enum RebreakMode {Fast, Instant}
+
+    private static final int LOCK_TICKS = 160;
+    private static final int MAX_ATTEMPTS = 5;
+    private static final int[][] STOPS = {{150, 0, 0}, {215, 90, 0}, {0, 155, 40}};
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgSwap = settings.createGroup("Swap");
@@ -83,10 +92,19 @@ public class SpeedMinev1 extends Module {
 
     private final Setting<Double> range = sgGeneral.add(new DoubleSetting.Builder()
         .name("range")
-        .description("Max distance from your eyes to the block center. Targets outside it are dropped.")
+        .description("Max distance from your eyes to the block center. Mining pauses outside it.")
         .defaultValue(5.2)
         .min(1.0)
         .sliderMax(6.0)
+        .build()
+    );
+
+    private final Setting<Integer> rangeGrace = sgGeneral.add(new IntSetting.Builder()
+        .name("range-grace")
+        .description("Ticks a target may stay out of range before it is dropped.")
+        .defaultValue(40)
+        .min(0)
+        .sliderMax(200)
         .build()
     );
 
@@ -131,6 +149,14 @@ public class SpeedMinev1 extends Module {
         .name("anti-queue")
         .description("Caps targets (1, or 2 with extra-break) by dropping the oldest.")
         .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> holdTarget = sgGeneral.add(new BoolSetting.Builder()
+        .name("hold-target")
+        .description("Targets added by other modules can't evict a block still on its first break. Your own clicks always can.")
+        .defaultValue(true)
+        .visible(antiQueue::get)
         .build()
     );
 
@@ -182,6 +208,15 @@ public class SpeedMinev1 extends Module {
         .build()
     );
 
+    private final Setting<Integer> stallTimeout = sgGeneral.add(new IntSetting.Builder()
+        .name("stall-timeout")
+        .description("Ticks after Stop with the block still standing before Start is resent to resync the server.")
+        .defaultValue(30)
+        .min(5)
+        .sliderMax(100)
+        .build()
+    );
+
     private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
         .name("rotate")
         .description("Rotates toward the block before starting.")
@@ -205,7 +240,7 @@ public class SpeedMinev1 extends Module {
 
     private final Setting<Boolean> notOnUse = sgSwap.add(new BoolSetting.Builder()
         .name("not-on-use")
-        .description("Won't swap while using an item.")
+        .description("Won't swap (or send Stop) while using an item.")
         .defaultValue(true)
         .visible(() -> swapMode.get() != SwapMode.None)
         .build()
@@ -221,7 +256,7 @@ public class SpeedMinev1 extends Module {
 
     private final Setting<Boolean> safeSwap = sgSwap.add(new BoolSetting.Builder()
         .name("safe-swap")
-        .description("Won't swap tools at 4 health or less while holding a totem in the main hand.")
+        .description("Won't swap tools (or send Stop) at 4 health or less while holding a totem in the main hand.")
         .defaultValue(true)
         .visible(() -> swapMode.get() != SwapMode.None)
         .build()
@@ -236,7 +271,7 @@ public class SpeedMinev1 extends Module {
 
     private final Setting<RenderStyle> renderStyle = sgRender.add(new EnumSetting.Builder<RenderStyle>()
         .name("render-style")
-        .description("Grow expands a red-to-green box from the center; Static draws a full block.")
+        .description("Grow expands a red-orange-green box from the center; Static draws a full block.")
         .defaultValue(RenderStyle.Grow)
         .visible(render::get)
         .build()
@@ -273,7 +308,7 @@ public class SpeedMinev1 extends Module {
     private final Setting<SettingColor> readySideColor = sgRender.add(new ColorSetting.Builder()
         .name("ready-side-color")
         .description("Side color when ready.")
-        .defaultValue(new SettingColor(0, 204, 0, 10))
+        .defaultValue(new SettingColor(0, 155, 40, 25))
         .visible(() -> render.get() && renderStyle.get() == RenderStyle.Static)
         .build()
     );
@@ -281,7 +316,7 @@ public class SpeedMinev1 extends Module {
     private final Setting<SettingColor> readyLineColor = sgRender.add(new ColorSetting.Builder()
         .name("ready-line-color")
         .description("Line color when ready.")
-        .defaultValue(new SettingColor(0, 204, 0, 255))
+        .defaultValue(new SettingColor(0, 155, 40, 255))
         .visible(() -> render.get() && renderStyle.get() == RenderStyle.Static)
         .build()
     );
@@ -289,7 +324,7 @@ public class SpeedMinev1 extends Module {
     private final Setting<SettingColor> sideColor = sgRender.add(new ColorSetting.Builder()
         .name("side-color")
         .description("Side color while mining.")
-        .defaultValue(new SettingColor(204, 0, 0, 10))
+        .defaultValue(new SettingColor(150, 0, 0, 25))
         .visible(() -> render.get() && renderStyle.get() == RenderStyle.Static)
         .build()
     );
@@ -297,7 +332,7 @@ public class SpeedMinev1 extends Module {
     private final Setting<SettingColor> lineColor = sgRender.add(new ColorSetting.Builder()
         .name("line-color")
         .description("Line color while mining.")
-        .defaultValue(new SettingColor(204, 0, 0, 255))
+        .defaultValue(new SettingColor(150, 0, 0, 255))
         .visible(() -> render.get() && renderStyle.get() == RenderStyle.Static)
         .build()
     );
@@ -305,12 +340,25 @@ public class SpeedMinev1 extends Module {
     private final Pool<MyBlock> blockPool = new Pool<>(MyBlock::new);
     public final List<MyBlock> blocks = new ArrayList<>();
     public Consumer<BlockPos> beforeStop;
+    private final ConcurrentLinkedQueue<BlockPos> airUpdates = new ConcurrentLinkedQueue<>();
     private volatile boolean resetPending;
     private boolean normalSwapped;
     private int lastStartEventTick = -1000;
 
     public SpeedMinev1() {
         super(AddonTemplate.CATEGORY, "speed-mine-v1", "Packet miner with early Stop, TPS sync, silent swap and instant rebreak.");
+    }
+
+    private static Color gradient(double t, int alpha) {
+        double p = Mth.clamp(t, 0, 1) * (STOPS.length - 1);
+        int i = Math.min((int) p, STOPS.length - 2);
+        double f = p - i;
+        int[] a = STOPS[i], b = STOPS[i + 1];
+        return new Color(
+            (int) (a[0] + (b[0] - a[0]) * f),
+            (int) (a[1] + (b[1] - a[1]) * f),
+            (int) (a[2] + (b[2] - a[2]) * f),
+            Mth.clamp(alpha, 0, 255));
     }
 
     @Override
@@ -321,6 +369,7 @@ public class SpeedMinev1 extends Module {
     private void clearTargets() {
         blockPool.freeAll(blocks);
         blocks.clear();
+        airUpdates.clear();
         if (normalSwapped) {
             normalSwapped = false;
             if (swapBack.get() && mc.player != null) InvUtils.swapBack();
@@ -334,8 +383,9 @@ public class SpeedMinev1 extends Module {
 
     @EventHandler
     private void onPacketReceive(PacketEvent.Receive event) {
-        // Packet thread: only flag it, the tick handler does the actual clear.
         if (event.packet instanceof ClientboundRespawnPacket) resetPending = true;
+        else if (event.packet instanceof ClientboundBlockUpdatePacket p && p.getBlockState().isAir())
+            airUpdates.add(p.getPos().immutable());
     }
 
     public boolean isAllowed(BlockPos pos) {
@@ -373,6 +423,12 @@ public class SpeedMinev1 extends Module {
         return true;
     }
 
+    private float scale() {
+        return tpsSync.get() ? Mth.clamp(TickRate.INSTANCE.getTickRate() / 20f, 0.05f, 1f) : 1f;
+    }
+
+    private double anim; // animation clock, seconds
+
     @EventHandler
     private void onStartBreakingBlock(StartBreakingBlockEvent event) {
         if (mc.player == null || mc.level == null) return;
@@ -385,16 +441,31 @@ public class SpeedMinev1 extends Module {
         lastStartEventTick = now;
         if (freshClick && isMiningBlock(event.blockPos)) removeTarget(event.blockPos);
 
-        addTarget(event.blockPos, event.direction);
+        addTarget(event.blockPos, event.direction, true);
     }
 
     public void addTarget(BlockPos pos, Direction direction) {
+        addTarget(pos, direction, false);
+    }
+
+    public void addTarget(BlockPos pos, Direction direction, boolean force) {
         if (mc.level == null || mc.player == null) return;
         if (!BlockUtils.canBreak(pos) || isMiningBlock(pos) || !inRange(pos)) return;
 
         if (antiQueue.get()) {
             int max = extraBreak.get() ? 2 : 1;
-            while (blocks.size() >= max) blockPool.free(blocks.remove(0));
+            while (blocks.size() >= max) {
+                MyBlock victim = null;
+                for (MyBlock o : blocks) {
+                    if (force || !holdTarget.get() || !o.isLocked()) {
+                        victim = o;
+                        break;
+                    }
+                }
+                if (victim == null) return;
+                blocks.remove(victim);
+                blockPool.free(victim);
+            }
         }
 
         blocks.add(blockPool.get().set(pos, direction));
@@ -422,6 +493,11 @@ public class SpeedMinev1 extends Module {
         }
         if (mc.player == null || mc.level == null) return;
 
+        BlockPos air;
+        while ((air = airUpdates.poll()) != null) {
+            for (MyBlock b : blocks) if (b.mining && !b.broken && b.blockPos.equals(air)) b.breakPending = true;
+        }
+
         blocks.removeIf(b -> {
             if (!b.shouldRemove()) return false;
             blockPool.free(b);
@@ -431,12 +507,17 @@ public class SpeedMinev1 extends Module {
         swapBackIfDone();
         if (blocks.isEmpty()) return;
 
-        float scale = tpsSync.get() ? Mth.clamp(TickRate.INSTANCE.getTickRate() / 20f, 0.05f, 1f) : 1f;
+        float scale = scale();
 
         for (MyBlock b : new ArrayList<>(blocks)) {
+            if (!inRange(b.blockPos)) {
+                if (b.mining && !b.broken) b.tick(scale);
+                continue;
+            }
+
             b.mine();
             if (b.broken) {
-                if (b.armed) b.tick(scale); // block is gone, server clock is still running
+                if (b.armed) b.tick(scale);
                 else if (b.mining && isInstant() && async.get() && canRebreakNow()) trySendStop(b, true);
                 continue;
             }
@@ -461,8 +542,7 @@ public class SpeedMinev1 extends Module {
             if (mc.player.tickCount - b.lastStopTick < gap) return;
         } else if (b.stopSent && !retryStop.get()) return;
 
-        sendStop(b);
-        b.stopSent = true;
+        if (sendStop(b)) b.stopSent = true;
     }
 
     private void parkOthers(MyBlock except) {
@@ -477,19 +557,25 @@ public class SpeedMinev1 extends Module {
         }
     }
 
-    private void sendStop(MyBlock b) {
-        if (beforeStop != null) beforeStop.accept(b.blockPos);
-        b.lastStopTick = mc.player.tickCount;
+    private boolean sendStop(MyBlock b) {
+        b.refreshTool();
 
         SwapMode mode = swapMode.get();
         int selected = mc.player.getInventory().getSelectedSlot();
-        boolean swap = mode != SwapMode.None && b.toolFound && b.toolSlot != selected
+        boolean wantsSwap = mode != SwapMode.None && b.toolFound && b.toolSlot != selected;
+        boolean swap = wantsSwap
             && (!mc.player.isUsingItem() || !notOnUse.get())
             && (!safeSwap.get() || !lowHealthTotem());
 
+        if (wantsSwap && !swap) return false;
+
+        if (beforeStop != null) beforeStop.accept(b.blockPos);
+        b.lastStopTick = mc.player.tickCount;
+        if (b.stopTick < 0) b.stopTick = mc.player.tickCount;
+
         if (swap) {
             if (mode == SwapMode.Silent) mc.player.connection.send(new ServerboundSetCarriedItemPacket(b.toolSlot));
-            else if (InvUtils.swap(b.toolSlot, swapBack.get())) normalSwapped = true; // stays on the tool until the block is done
+            else if (InvUtils.swap(b.toolSlot, swapBack.get())) normalSwapped = true;
         }
 
         mc.player.connection.send(new ServerboundPlayerActionPacket(
@@ -508,6 +594,7 @@ public class SpeedMinev1 extends Module {
         }
 
         if (swap && mode == SwapMode.Silent) mc.player.connection.send(new ServerboundSetCarriedItemPacket(selected));
+        return true;
     }
 
     @Override
@@ -534,12 +621,17 @@ public class SpeedMinev1 extends Module {
         public Direction direction;
 
         public int timer, startTime, toolSlot, lastStopTick = -1000;
-        public boolean mining, stopSent, toolFound, broken, delayed, armed;
-        public double progress;
+        public int addedTick, stopTick = -1, rotateTick = -1, outTicks, attempts;
+        public boolean mining, stopSent, toolFound, broken, delayed, armed, breakPending, everBroke;
+        public double progress, shown;
 
         public MyBlock set(BlockPos pos, Direction dir) {
             blockPos = pos;
             direction = dir;
+            everBroke = false;
+            attempts = 0;
+            shown = 0;
+            addedTick = mc.player.tickCount;
             restart(mc.level.getBlockState(pos));
             return this;
         }
@@ -547,18 +639,30 @@ public class SpeedMinev1 extends Module {
         public void restart(BlockState state) {
             blockState = state;
             block = state.getBlock();
-            FindItemResult fir = InvUtils.findFastestTool(state);
-            toolFound = fir.found();
-            toolSlot = toolFound ? fir.slot() : mc.player.getInventory().getSelectedSlot();
+            refreshTool();
             mining = false;
             stopSent = false;
             broken = false;
             delayed = false;
             armed = false;
+            breakPending = false;
             lastStopTick = -1000;
+            stopTick = -1;
+            rotateTick = -1;
+            outTicks = 0;
             progress = 0;
             timer = noBreakDelay.get() ? 0 : delay.get();
             startTime = mc.player.tickCount;
+        }
+
+        public void refreshTool() {
+            FindItemResult fir = InvUtils.findFastestTool(blockState);
+            toolFound = fir.found();
+            toolSlot = toolFound ? fir.slot() : mc.player.getInventory().getSelectedSlot();
+        }
+
+        public boolean isLocked() {
+            return !broken && !everBroke && mc.player.tickCount - addedTick < LOCK_TICKS;
         }
 
         public double target() {
@@ -566,45 +670,93 @@ public class SpeedMinev1 extends Module {
         }
 
         public void tick(float scale) {
+            refreshTool();
             int slot = delayed || swapMode.get() == SwapMode.None || !toolFound
                 ? mc.player.getInventory().getSelectedSlot() : toolSlot;
             progress += BlockUtils.getBreakDelta(slot, blockState) * scale;
         }
 
+        private void resync() {
+            mining = false;
+            stopSent = false;
+            broken = false;
+            delayed = false;
+            armed = false;
+            breakPending = false;
+            lastStopTick = -1000;
+            stopTick = -1;
+            rotateTick = -1;
+            progress = 0;
+            timer = 0;
+            startTime = mc.player.tickCount;
+        }
+
+        private boolean stalled(int now) {
+            if (!mining || !stopSent || stopTick < 0) return false;
+            int limit = (int) (stallTimeout.get() / Math.max(0.25f, scale()));
+            if (now - stopTick < limit) return false;
+            if (++attempts > MAX_ATTEMPTS) return true;
+            resync();
+            return false;
+        }
+
         public boolean shouldRemove() {
-            if (!inRange(blockPos)) return true;
+            int now = mc.player.tickCount;
+
+            if (!inRange(blockPos)) return ++outTicks > rangeGrace.get();
+            outTicks = 0;
 
             BlockState current = mc.level.getBlockState(blockPos);
 
             if (current.isAir()) {
+                if (!broken) startTime = now;
                 broken = true;
+                everBroke = true;
+                breakPending = false;
+                attempts = 0;
                 if (rebreakBind.get().isSet() && rebreakBind.get().isPressed()) {
-                    startTime = mc.player.tickCount;
+                    startTime = now;
                     return false;
                 }
-                // Instant keeps the target until you leave range, click another block or re-click this one.
                 if (isInstant() && canRebreakNow()) return false;
-                return mc.player.tickCount - startTime > (armed ? 200 : 70);
+                return now - startTime > (armed ? 200 : 70);
             }
 
-            if (broken && canRebreakNow() && current.getBlock() == block && (armed || isInstant())) {
-                // Block is back. Progress was kept (Instant) or counted while it was gone (Fast): straight to Stop.
-                blockState = current;
-                if (isInstant()) progress = Math.max(progress, stopThreshold.get());
-                armed = false;
-                broken = false;
-                stopSent = false;
-                mining = true;
-                startTime = mc.player.tickCount;
-                return false;
+            if (breakPending && isInstant()) {
+                broken = true;
+                everBroke = true;
+                attempts = 0;
+            }
+            breakPending = false;
+
+            if (broken) {
+                if (canRebreakNow() && current.getBlock() == block && (armed || isInstant())) {
+                    blockState = current;
+                    if (isInstant()) progress = Math.max(progress, stopThreshold.get());
+                    armed = false;
+                    broken = false;
+                    stopSent = false;
+                    mining = true;
+                    stopTick = -1;
+                    startTime = now;
+                    return false;
+                }
+                if (canRebreakNow() && current.getBlock() != block) {
+                    restart(current);
+                    return false;
+                }
+                return true;
             }
 
-            if (canRebreakNow() && current.getBlock() != block) {
+            if (current.getBlock() != block) {
+                if (!canRebreakNow()) return true;
                 restart(current);
                 return false;
             }
 
-            return progress > 2 && mc.player.tickCount - startTime > 60;
+            if (delayed) return now - startTime > 200;
+            if (now - startTime > 800) return true;
+            return stalled(now);
         }
 
         public boolean isReady() {
@@ -622,8 +774,15 @@ public class SpeedMinev1 extends Module {
                 return;
             }
 
-            if (rotate.get()) Rotations.rotate(Rotations.getYaw(blockPos), Rotations.getPitch(blockPos), 50, this::sendStart);
-            else sendStart();
+            int now = mc.player.tickCount;
+            if (rotate.get()) {
+                if (rotateTick < 0) rotateTick = now;
+                if (now - rotateTick < 3) {
+                    Rotations.rotate(Rotations.getYaw(blockPos), Rotations.getPitch(blockPos), 50, this::sendStart);
+                    return;
+                }
+            }
+            sendStart();
         }
 
         private void sendStart() {
@@ -632,6 +791,8 @@ public class SpeedMinev1 extends Module {
             mc.player.swing(InteractionHand.MAIN_HAND);
             parkOthers(this);
             startTime = mc.player.tickCount;
+            rotateTick = -1;
+            stopTick = -1;
             mc.getConnection().send(new ServerboundPlayerActionPacket(
                 ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, blockPos, direction
             ));
@@ -643,13 +804,13 @@ public class SpeedMinev1 extends Module {
             mining = true;
 
             if (instantBreak.get() && !delayed) {
+                refreshTool();
                 int slot = swapMode.get() == SwapMode.None || !toolFound
                     ? mc.player.getInventory().getSelectedSlot() : toolSlot;
                 double delta = BlockUtils.getBreakDelta(slot, blockState);
                 if (delta >= stopThreshold.get()) {
                     progress = delta;
-                    sendStop(this);
-                    stopSent = true;
+                    if (sendStop(this)) stopSent = true;
                 }
             }
         }
@@ -660,25 +821,70 @@ public class SpeedMinev1 extends Module {
             ));
         }
 
+        @EventHandler
         public void render(Render3DEvent event) {
+            anim += event.frameTime;
+
             if (renderStyle.get() == RenderStyle.Grow) {
-                double size = Math.min(1.0, progress / target());
-                int red = (int) ((1.0 - size) * 255);
-                int green = (int) (size * 255);
+                double goal = Math.min(1.0, progress / target());
+                shown += (goal - shown) * Math.min(1.0, event.frameTime * 18);
+                if (Math.abs(goal - shown) < 0.002) shown = goal;
 
-                Color renderSide = new Color(red, green, 0, growSideAlpha.get());
-                Color renderLine = new Color(red, green, 0, growLineAlpha.get());
+                double x = blockPos.getX(), y = blockPos.getY(), z = blockPos.getZ();
+                double cx = x + 0.5, cy = y + 0.5, cz = z + 0.5;
 
-                double half = size / 2.0;
-                double cx = blockPos.getX() + 0.5;
-                double cy = blockPos.getY() + 0.5;
-                double cz = blockPos.getZ() + 0.5;
+                // Ease-out so the growth snaps fast then settles
+                double e = 1.0 - Math.pow(1.0 - shown, 3);
+                boolean done = shown >= 0.999;
 
-                event.renderer.box(
-                    cx - half, cy - half, cz - half,
-                    cx + half, cy + half, cz + half,
-                    renderSide, renderLine, shapeMode.get(), 0
-                );
+                // Pulse (0..1), faster once finished
+                double pulse = 0.5 + 0.5 * Math.sin(anim * (done ? 14 : 6));
+
+                Color base = gradient(shown, 255);
+                Color lineCol = done ? lerp(base, new Color(255, 255, 255, 255), pulse) : base;
+
+                // 1) Outer target wireframe: always full-size, high contrast, breathing alpha
+                event.renderer.box(x, y, z, x + 1, y + 1, z + 1,
+                    new Color(0, 0, 0, 0), a(base, (int) (110 + 100 * pulse)), ShapeMode.Lines, 0);
+
+                // 2) Growing shell: bright outline + denser fill
+                double half = Math.max(0.02, e / 2.0) - 0.002;
+                event.renderer.box(cx - half, cy - half, cz - half, cx + half, cy + half, cz + half,
+                    a(base, Math.min(255, growSideAlpha.get() + 40)), a(lineCol, 255),
+                    shapeMode.get(), 0);
+
+                // 3) Counter-pulsing inner core (opposite phase to the outer wireframe)
+                double core = half * (0.45 + 0.15 * (1.0 - pulse));
+                event.renderer.box(cx - core, cy - core, cz - core, cx + core, cy + core, cz + core,
+                    a(base, Math.min(255, (int) (growSideAlpha.get() * 0.9))),
+                    a(lineCol, 200), ShapeMode.Both, 0);
+
+                // 4) Corner brackets on the growing shell (HUD / targeting look)
+                double len = Math.max(0.04, half * 0.45);
+                Color tick = a(lineCol, 255);
+                for (int sx = -1; sx <= 1; sx += 2) {
+                    for (int sy = -1; sy <= 1; sy += 2) {
+                        for (int sz = -1; sz <= 1; sz += 2) {
+                            double px = cx + sx * half, py = cy + sy * half, pz = cz + sz * half;
+                            event.renderer.line(px, py, pz, px - sx * len, py, pz, tick);
+                            event.renderer.line(px, py, pz, px, py - sy * len, pz, tick);
+                            event.renderer.line(px, py, pz, px, py, pz - sz * len, tick);
+                        }
+                    }
+                }
+
+                // 5) Scan ring sweeping up the block while mining
+                if (!done) {
+                    double t = (anim * 1.6) % 1.0;
+                    double ry = y + t;
+                    int ringAlpha = (int) (255 * Math.sin(Math.PI * t));
+                    Color ring = a(base, ringAlpha);
+                    double e0 = 0.002, e1 = 1 - 0.002;
+                    event.renderer.line(x + e0, ry, z + e0, x + e1, ry, z + e0, ring);
+                    event.renderer.line(x + e1, ry, z + e0, x + e1, ry, z + e1, ring);
+                    event.renderer.line(x + e1, ry, z + e1, x + e0, ry, z + e1, ring);
+                    event.renderer.line(x + e0, ry, z + e1, x + e0, ry, z + e0, ring);
+                }
                 return;
             }
 
@@ -696,8 +902,24 @@ public class SpeedMinev1 extends Module {
                 z2 = blockPos.getZ() + shape.max(Direction.Axis.Z);
             }
 
-            if (isReady()) event.renderer.box(x1, y1, z1, x2, y2, z2, readySideColor.get(), readyLineColor.get(), shapeMode.get(), 0);
+            if (isReady())
+                event.renderer.box(x1, y1, z1, x2, y2, z2, readySideColor.get(), readyLineColor.get(), shapeMode.get(), 0);
             else event.renderer.box(x1, y1, z1, x2, y2, z2, sideColor.get(), lineColor.get(), shapeMode.get(), 0);
         }
+
+
+        private static Color a(Color c, int alpha) {
+            return new Color(c.r, c.g, c.b, Math.max(0, Math.min(255, alpha)));
+        }
+
+        private static Color lerp(Color c1, Color c2, double t) {
+            return new Color(
+                (int) (c1.r + (c2.r - c1.r) * t),
+                (int) (c1.g + (c2.g - c1.g) * t),
+                (int) (c1.b + (c2.b - c1.b) * t),
+                (int) (c1.a + (c2.a - c1.a) * t));
+        }
+
     }
+
 }

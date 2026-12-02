@@ -4,11 +4,23 @@
   "compatibilityLevel": "JAVA_21",
   "refmap": "addon-template.refmap.json",
   "client": [
+    "ChamsEntityRenderDispatcherMixin",
+    "ChamsLevelRendererMixin",
+    "EntityMixin",
+    "EntityRendererMixin",
+    "EntityRenderStateMixin",
     "ExampleMixin",
     "GameRendererMixin",
     "ItemInHandRendererMixin",
     "LevelRendererAccessor",
-    "SubmitNodeStorageAccessor"
+    "MinecraftMixin",
+    "SubmitNodeStorageAccessor",
+    "ClientClockManagerMixin",
+    "LivingEntityMixin",
+    "ItemInHandRendererAccessor",
+    "BlockBehaviourMixin",
+    "PlayerMixin",
+    "FogRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 1

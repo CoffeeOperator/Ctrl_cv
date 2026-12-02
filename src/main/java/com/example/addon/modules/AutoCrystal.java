@@ -151,6 +151,10 @@ public class AutoCrystal extends Module {
         .name("obsidian-penalty").description("Extra damage an obsidian spot needs over an existing base.")
         .defaultValue(1.5).min(0).sliderMax(10).visible(() -> place.get() && placeObsidian.get()).build());
 
+    private final Setting<Boolean> airPlace = sgPlace.add(new BoolSetting.Builder()
+        .name("air-place").description("Places obsidian with no adjacent block by clicking a face of an air block. Uses the same damage and range rules.")
+        .defaultValue(true).visible(() -> place.get() && placeObsidian.get()).build());
+
     private final Setting<Double> obsidianMinDamage = sgPlace.add(new DoubleSetting.Builder()
         .name("obsidian-min-damage").description("Minimum damage the crystal must deal for obsidian to be placed. Kills and pops always qualify.")
         .defaultValue(6.0).min(0).sliderMax(20).visible(() -> place.get() && placeObsidian.get()).build());
@@ -267,8 +271,8 @@ public class AutoCrystal extends Module {
         if (forcedPos != null) handleForced();
         if (targets.isEmpty()) return;
 
-        if (breakCrystals.get() && ticks - lastBreak >= breakDelay.get()) breakBest();
-        if (place.get() && mineSync.get() != MineSync.Only && ticks - lastPlace >= placeDelay.get()) placeBest();
+        if (breakCrystals.get() && ticks - lastBreak >= TpsSync.scale(breakDelay.get())) breakBest();
+        if (place.get() && mineSync.get() != MineSync.Only && ticks - lastPlace >= TpsSync.scale(placeDelay.get())) placeBest();
     }
 
     @EventHandler
@@ -369,7 +373,7 @@ public class AutoCrystal extends Module {
         Vec3 eye = mc.player.getEyePosition();
         BlockPos origin = BlockPos.containing(eye);
         int r = (int) Math.ceil(placeRange.get());
-        boolean obby = placeObsidian.get() && ticks - lastObby >= obsidianDelay.get() && InvUtils.findInHotbar(Items.OBSIDIAN).found();
+        boolean obby = placeObsidian.get() && ticks - lastObby >= TpsSync.scale(obsidianDelay.get()) && InvUtils.findInHotbar(Items.OBSIDIAN).found();
 
         BlockPos best = null;
         BlockHitResult bestHit = null;
@@ -627,6 +631,14 @@ public class AutoCrystal extends Module {
             BlockState state = mc.level.getBlockState(neighbor);
             if (state.isAir() || state.canBeReplaced()) continue;
 
+            Vec3 loc = Vec3.atCenterOf(neighbor).relative(d.getOpposite(), 0.5);
+            if (eye.distanceTo(loc) <= placeRange.get()) return new BlockHitResult(loc, d.getOpposite(), neighbor, false);
+        }
+
+        if (!airPlace.get()) return null;
+
+        for (Direction d : SUPPORT) {
+            BlockPos neighbor = pos.relative(d);
             Vec3 loc = Vec3.atCenterOf(neighbor).relative(d.getOpposite(), 0.5);
             if (eye.distanceTo(loc) <= placeRange.get()) return new BlockHitResult(loc, d.getOpposite(), neighbor, false);
         }

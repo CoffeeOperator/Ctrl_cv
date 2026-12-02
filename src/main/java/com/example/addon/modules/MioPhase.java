@@ -63,7 +63,7 @@ public class MioPhase extends Module {
     private int grounded;
 
     public MioPhase() {
-        super(AddonTemplate.CATEGORY, "phase", "Phases you into blocks.");
+        super(AddonTemplate.CATEGORY, "phase +", "Phases you into blocks.");
     }
 
     private Setting<Boolean> pearlBool(String name, boolean def) {

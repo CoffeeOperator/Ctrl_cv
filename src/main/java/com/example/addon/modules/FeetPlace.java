@@ -60,6 +60,7 @@ public class FeetPlace extends Module {
     private static final int CONFIRM_TICKS = 6;
     private static final int FACE_WINDOW = 60;
     private static final int FACE_HOLD = 200;
+    private static final int ATTACK_GAP = 3;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgShape = settings.createGroup("Shape");
@@ -88,11 +89,16 @@ public class FeetPlace extends Module {
     private final Setting<CrystalHandling> crystalHandling = sgPlace.add(new EnumSetting.Builder<CrystalHandling>().name("crystal-handling").defaultValue(CrystalHandling.Attack).build());
     private final Setting<Boolean> instant = sgPlace.add(new BoolSetting.Builder().name("instant").description("Places in the same cycle as the crystal attack and reacts to crystal spawns.").defaultValue(true).build());
     private final Setting<IgnoreMode> blockIgnore = sgPlace.add(new EnumSetting.Builder<IgnoreMode>().name("block-ignore").description("Skips blocks SpeedMinev1 is mining and/or spots around nearby enemies.").defaultValue(IgnoreMode.Mining).build());
+    private final Setting<Boolean> breakReact = sgPlace.add(new BoolSetting.Builder().name("break-react").description("Skips the place delay while an enemy is about to break a surround block.").defaultValue(true).build());
+    private final Setting<Double> breakThreshold = sgPlace.add(new DoubleSetting.Builder().name("break-threshold").description("Break progress at which refilling gets priority.").defaultValue(0.8).min(0.1).sliderMax(1.5).visible(breakReact::get).build());
 
     private final Setting<Boolean> reachCheck = sgPlace.add(new BoolSetting.Builder().name("reach-check").description("Skips spots you can't reach or click from your eye position.").defaultValue(true).build());
     private final Setting<Integer> maxAttempts = sgPlace.add(new IntSetting.Builder().name("max-attempts").description("Tries on one spot before it goes on cooldown.").defaultValue(3).min(1).sliderMax(10).build());
     private final Setting<Integer> failCooldown = sgPlace.add(new IntSetting.Builder().name("fail-cooldown").description("Ticks a failing spot is skipped.").defaultValue(10).min(1).sliderMax(40).build());
     private final Setting<Integer> settleTicks = sgPlace.add(new IntSetting.Builder().name("settle-ticks").description("Ticks your footprint must stay unchanged before far-side blocks are placed.").defaultValue(2).min(0).sliderMax(10).build());
+
+    private final Setting<Integer> rotateActions = sgPlace.add(new IntSetting.Builder().name("rotate-actions").description("Max rotating attacks + places per tick; each one sends an extra look packet.").defaultValue(2).min(1).sliderMax(6).visible(rotate::get).build());
+    private final Setting<Integer> lagbackPause = sgPlace.add(new IntSetting.Builder().name("lagback-pause").description("Ticks attacks and places are held after a position correction.").defaultValue(2).min(0).sliderMax(10).build());
 
     private final Setting<CenterMode> centerMode = sgMovement.add(new EnumSetting.Builder<CenterMode>().name("center-mode").defaultValue(CenterMode.None).build());
     private final Setting<Boolean> onlyOnGround = sgMovement.add(new BoolSetting.Builder().name("only-on-ground").defaultValue(false).build());
@@ -105,7 +111,7 @@ public class FeetPlace extends Module {
 
     private final Set<BlockPos> targets = new LinkedHashSet<>();
     private final Map<BlockPos, Long> lastAttempt = new HashMap<>();
-    private final Set<Integer> attacked = new HashSet<>();
+    private final Map<Integer, Integer> attacked = new HashMap<>();
     private final Map<BlockPos, int[]> attempts = new HashMap<>();
     private final Map<BlockPos, Integer> cooldowns = new HashMap<>();
 
@@ -120,7 +126,7 @@ public class FeetPlace extends Module {
     private double baselineY;
     private int ticks, delayTimer, lagbackUntil, faceUntil;
     private boolean centered, sequentialDone;
-    private int placedThisTick;
+    private int placedThisTick, rotActions, pauseUntil;
     private final ArrayDeque<String> history = new ArrayDeque<>();
     private int lastPlaceTick = -100;
 
@@ -132,7 +138,7 @@ public class FeetPlace extends Module {
     public void onActivate() {
         ticks = delayTimer = lagbackUntil = faceUntil = 0;
         centered = sequentialDone = false;
-        placedThisTick = 0;
+        placedThisTick = rotActions = pauseUntil = 0;
         history.clear();
         lastPlaceTick = -100;
         lastAttempt.clear();
@@ -161,7 +167,8 @@ public class FeetPlace extends Module {
         ticks++;
         sequentialDone = false;
         placedThisTick = 0;
-        attacked.clear();
+        rotActions = 0;
+        attacked.values().removeIf(t -> ticks - t >= ATTACK_GAP);
 
         Set<BlockPos> current = footprint();
         if (current.equals(lastFootprint)) stableTicks++;
@@ -179,12 +186,12 @@ public class FeetPlace extends Module {
 
         if (!centered && centerMode.get() != CenterMode.None && !mc.player.isPassenger()) centered = centerPlayer();
 
-        if (delayTimer > 0) {
+        if (delayTimer > 0 && !breakImminent()) {
             delayTimer--;
             return;
         }
 
-        if (cycle() > 0) delayTimer = placeDelay.get();
+        if (cycle() > 0) delayTimer = TpsSync.scale(placeDelay.get());
     }
 
     @EventHandler
@@ -197,6 +204,7 @@ public class FeetPlace extends Module {
                 if (debug.get()) dumpLagback();
                 baselineY = mc.player.getY();
                 lagbackUntil = ticks + 5;
+                pauseUntil = ticks + lagbackPause.get();
             });
         } else if (packet instanceof ClientboundBlockUpdatePacket update) {
             BlockPos at = update.getPos();
@@ -216,6 +224,19 @@ public class FeetPlace extends Module {
                 if (mc.level.getEntity(id) instanceof EndCrystal) onCrystalSpawn();
             });
         }
+    }
+
+    private boolean breakImminent() {
+        if (!breakReact.get()) return false;
+
+        BreakIndicators bi = Modules.get().get(BreakIndicators.class);
+        if (bi == null || !bi.isActive()) return false;
+
+        for (BlockPos pos : targets) {
+            if (bi.isBreakingByOther(pos) && bi.getProgress(pos) >= breakThreshold.get()) return true;
+        }
+
+        return false;
     }
 
     private void log(String line) {
@@ -305,7 +326,7 @@ public class FeetPlace extends Module {
     }
 
     private int cycle() {
-        if (mc.player == null || mc.level == null || !canAct()) return 0;
+        if (mc.player == null || mc.level == null || ticks < pauseUntil || !canAct()) return 0;
 
         rebuildTargets();
         return fill();
@@ -436,7 +457,7 @@ public class FeetPlace extends Module {
         int sweepSkipped = 0;
 
         for (BlockPos pos : order) {
-            if (placed >= budget) break;
+            if (placed >= budget || (rotate.get() && rotActions >= rotateActions.get())) break;
 
             Long previous = lastAttempt.get(pos);
             if (previous != null && now - previous < gap) continue;
@@ -463,6 +484,7 @@ public class FeetPlace extends Module {
             if (BlockUtils.place(place, blocks, rotate.get(), 50, true, true, true)) {
                 lastAttempt.put(place, now);
                 placed++;
+                if (rotate.get()) rotActions++;
                 lastPlaceTick = ticks;
 
                 int[] record = attempts.computeIfAbsent(pos, key -> new int[2]);
@@ -486,11 +508,14 @@ public class FeetPlace extends Module {
         if (crystalHandling.get() == CrystalHandling.Off) return true;
 
         for (EndCrystal crystal : mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(pos))) {
-            if (!crystal.isAlive() || attacked.contains(crystal.getId())) continue;
+            if (!crystal.isAlive()) continue;
+            Integer last = attacked.get(crystal.getId());
+            if (last != null && ticks - last < ATTACK_GAP) continue;
             if (mc.player.distanceTo(crystal) > mc.player.entityInteractionRange() - 0.1) return false;
 
+            if (rotate.get() && rotActions >= rotateActions.get()) return false;
             attack(crystal);
-            attacked.add(crystal.getId());
+            attacked.put(crystal.getId(), ticks);
             if (!instant.get()) return false;
         }
 
@@ -499,6 +524,7 @@ public class FeetPlace extends Module {
 
     private void attack(EndCrystal crystal) {
         log("attack crystal " + crystal.blockPosition().toShortString());
+        if (rotate.get()) rotActions++;
         Runnable action = () -> {
             mc.gameMode.attack(mc.player, crystal);
             mc.player.swing(InteractionHand.MAIN_HAND);
