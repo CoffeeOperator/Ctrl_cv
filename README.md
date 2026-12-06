@@ -14,3 +14,9 @@ code is still being written and tested, so don't expect everything to work right
 
 <img width="1920" height="1037" alt="2026-12-01_01 37 54" src="https://github.com/user-attachments/assets/2c2603dd-e053-451c-8bfd-dd60be0011b1" />
 
+<img width="1919" height="1055" alt="Screenshot_2026-12-06_01-45-30" src="https://github.com/user-attachments/assets/96ec5f8d-a86e-49a8-975d-468665e13ac7" />
+
+<img width="1851" height="932" alt="Screenshot_2026-12-03_12-44-29" src="https://github.com/user-attachments/assets/df844de5-3504-477c-a249-e2aef10bb3e9" />
+
+<img width="1919" height="1058" alt="Screenshot_2026-12-05_08-46-19" src="https://github.com/user-attachments/assets/de2184a0-22b9-43aa-b131-0bbfbd3449aa" />
+
