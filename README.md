@@ -1,5 +1,7 @@
 ## All I need is 3 keys, Ctrl C+V
 
+Im still adding licensing to modules.....
+
 <img width="1440" height="1440" alt="Ctrl + cv" src="https://github.com/user-attachments/assets/af313af8-eae2-4bda-914c-99e252830743" />
 
 Ctrl_cv is an open source Grim safe crystal pvp addon for meteor addon on 26.2. basically all core pvp modules pasted into one addon so you don't need some sketchy closed source client.
