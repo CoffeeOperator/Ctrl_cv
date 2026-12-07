@@ -1,11 +1,13 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.HoldingManager;
+import com.example.addon.managers.RotationManager;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.world.InteractionHand;
@@ -27,6 +29,7 @@ public class AutoExpPlus extends Module {
     private static final EquipmentSlot[] ARMOR = {
         EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET
     };
+    private static final int ROTATION_PRIORITY = 10;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgStop = settings.createGroup("Stop");
@@ -121,6 +124,9 @@ public class AutoExpPlus extends Module {
     private int swappedHotbarSlot = -1;
     private int originalSlot;
     private int ticksSinceThrow;
+    private int pendingSlot = -1;
+    private InteractionHand pendingHand;
+    private boolean throwPending;
     private boolean active;
     public boolean stopped;
 
@@ -139,6 +145,9 @@ public class AutoExpPlus extends Module {
     @Override
     public void onActivate() {
         stopped = false;
+        throwPending = false;
+        pendingHand = null;
+        pendingSlot = -1;
         ticksSinceThrow = rotate.get() ? 0 : 99;
         if (mc.player != null) originalSlot = mc.player.getInventory().getSelectedSlot();
     }
@@ -146,6 +155,7 @@ public class AutoExpPlus extends Module {
     @Override
     public void onDeactivate() {
         active = false;
+        throwPending = false;
         if (mc.player == null || mc.level == null) {
             swappedInventorySlot = -1;
             swappedHotbarSlot = -1;
@@ -169,6 +179,7 @@ public class AutoExpPlus extends Module {
     @EventHandler
     private void onTick(TickEvent.Pre event) {
         active = false;
+        throwPending = false;
         if (mc.player == null || mc.level == null || mc.gameMode == null) return;
 
         ticksSinceThrow++;
@@ -205,25 +216,42 @@ public class AutoExpPlus extends Module {
         stopped = false;
 
         if (haveBottles && ticksSinceThrow >= delay.get()) {
-            ticksSinceThrow = 0;
-
-            final InteractionHand throwHand = hand;
-            final int throwSlot = slot;
-            if (rotate.get()) Rotations.rotate(mc.player.getYRot(), 90, 100, () -> throwBottles(throwHand, throwSlot));
-            else throwBottles(throwHand, throwSlot);
+            throwPending = true;
+            pendingHand = hand;
+            pendingSlot = slot;
         }
 
         active = true;
     }
 
-    private void throwBottles(InteractionHand hand, int slot) {
-        if (mc.player == null || mc.gameMode == null) return;
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (!throwPending) return;
+        throwPending = false;
 
+        if (mc.player == null || mc.level == null || mc.gameMode == null || pendingHand == null) return;
+
+        if (rotate.get()) {
+            float[] down = {mc.player.getYRot(), 90f};
+            if (!RotationManager.get().requestRotation(down, ROTATION_PRIORITY)) return;
+        }
+
+        ticksSinceThrow = 0;
+        throwBottles(pendingHand, pendingSlot);
+
+        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
+
+    private void throwBottles(InteractionHand hand, int slot) {
         boolean silent = mode.get() == SwapMode.Silent;
         boolean swapped = false;
 
-        if (hand == InteractionHand.MAIN_HAND && slot != -1 && slot != mc.player.getInventory().getSelectedSlot()) {
-            swapped = InvUtils.swap(slot, silent);
+        if (hand == InteractionHand.MAIN_HAND && slot != -1) {
+            if (slot != mc.player.getInventory().getSelectedSlot()) swapped = InvUtils.swap(slot, silent);
+            if (HoldingManager.get().getSlot() != slot) {
+                if (swapped && silent) InvUtils.swapBack();
+                return;
+            }
         }
 
         for (int i = 0; i < frequency.get(); i++) mc.gameMode.useItem(mc.player, hand);

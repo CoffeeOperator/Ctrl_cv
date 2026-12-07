@@ -1,6 +1,10 @@
 package com.example.addon;
 
 import com.example.addon.commands.CommandExample;
+import com.example.addon.managers.HoldingManager;
+import com.example.addon.managers.MovementPredictionManager;
+import com.example.addon.managers.RotationManager;
+import com.example.addon.modules.AntiCheat;
 import com.example.addon.commands.CfgCommand;
 import com.example.addon.hud.HudExample;
 import com.example.addon.hud.SoundCloudHud;
@@ -26,7 +30,9 @@ public class AddonTemplate extends MeteorAddon {
     @Override
     public void onInitialize() {
         LOG.info("Initializing Ctrl_cv Addon Framework");
-
+        RotationManager.init();
+        HoldingManager.init();
+        MovementPredictionManager.init();
 
         Modules.get().add(new HoleSnap());
         Modules.get().add(new FastLatency());
@@ -37,7 +43,7 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new NoRotatePlus());
         Modules.get().add(new MioPhase());
         Modules.get().add(new HorseFly());
-        Modules.get().add(new AutoTotPlus());// Commands
+        Modules.get().add(new AutoTotPlus());
         Modules.get().add(new SpeedMinev1());
         Modules.get().add(new AutoMine());
         Modules.get().add(new FeetPlace());
@@ -62,7 +68,6 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new SmarterStepPlus());
         Modules.get().add(new AutoPotPlus());
         Modules.get().add(new AuraPlus());
-        Modules.get().add(new CtrlCfgManager());
         Modules.get().add(new AutoExpPlus());
         Modules.get().add(new SoundCloudPlayer());
         Modules.get().add(new FastStash());
@@ -80,6 +85,13 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new AutoRespawn());
         Modules.get().add(new AntiTrap());
         Modules.get().add(new TpsSync());
+        Modules.get().add(new AntiCheat());
+        Modules.get().add(new VelocityModule());
+        Modules.get().add(new WebAura());
+        Modules.get().add(new Pusher());
+        Modules.get().add(new TrapEscape());
+
+
 
         Commands.add(new CfgCommand());
         Commands.add(new CommandExample());

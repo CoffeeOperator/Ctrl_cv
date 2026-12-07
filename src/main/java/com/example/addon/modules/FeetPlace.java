@@ -1,6 +1,8 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
@@ -14,7 +16,6 @@ import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.meteorclient.utils.player.PlayerUtils;
 import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
-import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -31,9 +32,19 @@ import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.AnvilBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CraftingTableBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.LeverBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
@@ -57,6 +68,10 @@ public class FeetPlace extends Module {
     public enum Sequential { None, Strict, Strong }
     public enum IgnoreMode { None, Mining, Enemy, Both }
 
+    private record Placement(BlockPos neighbour, Direction face, Vec3 hit) {
+    }
+
+    private static final int ROTATION_PRIORITY = 200;
     private static final int CONFIRM_TICKS = 6;
     private static final int FACE_WINDOW = 60;
     private static final int FACE_HOLD = 200;
@@ -97,7 +112,7 @@ public class FeetPlace extends Module {
     private final Setting<Integer> failCooldown = sgPlace.add(new IntSetting.Builder().name("fail-cooldown").description("Ticks a failing spot is skipped.").defaultValue(10).min(1).sliderMax(40).build());
     private final Setting<Integer> settleTicks = sgPlace.add(new IntSetting.Builder().name("settle-ticks").description("Ticks your footprint must stay unchanged before far-side blocks are placed.").defaultValue(2).min(0).sliderMax(10).build());
 
-    private final Setting<Integer> rotateActions = sgPlace.add(new IntSetting.Builder().name("rotate-actions").description("Max rotating attacks + places per tick; each one sends an extra look packet.").defaultValue(2).min(1).sliderMax(6).visible(rotate::get).build());
+    private final Setting<Integer> rotateActions = sgPlace.add(new IntSetting.Builder().name("rotate-actions").description("Silent mode only: max rotating attacks + places per tick; each one sends an extra look packet.").defaultValue(2).min(1).sliderMax(6).visible(rotate::get).build());
     private final Setting<Integer> lagbackPause = sgPlace.add(new IntSetting.Builder().name("lagback-pause").description("Ticks attacks and places are held after a position correction.").defaultValue(2).min(0).sliderMax(10).build());
 
     private final Setting<CenterMode> centerMode = sgMovement.add(new EnumSetting.Builder<CenterMode>().name("center-mode").defaultValue(CenterMode.None).build());
@@ -126,7 +141,8 @@ public class FeetPlace extends Module {
     private double baselineY;
     private int ticks, delayTimer, lagbackUntil, faceUntil;
     private boolean centered, sequentialDone;
-    private int placedThisTick, rotActions, pauseUntil;
+    private int placedThisTick, rotated, pauseUntil;
+    private boolean actPending, reactPending;
     private final ArrayDeque<String> history = new ArrayDeque<>();
     private int lastPlaceTick = -100;
 
@@ -138,7 +154,8 @@ public class FeetPlace extends Module {
     public void onActivate() {
         ticks = delayTimer = lagbackUntil = faceUntil = 0;
         centered = sequentialDone = false;
-        placedThisTick = rotActions = pauseUntil = 0;
+        placedThisTick = rotated = pauseUntil = 0;
+        actPending = reactPending = false;
         history.clear();
         lastPlaceTick = -100;
         lastAttempt.clear();
@@ -160,6 +177,11 @@ public class FeetPlace extends Module {
         }
     }
 
+    @Override
+    public void onDeactivate() {
+        actPending = reactPending = false;
+    }
+
     @EventHandler
     private void onTick(TickEvent.Pre event) {
         if (mc.player == null || mc.level == null) return;
@@ -167,7 +189,8 @@ public class FeetPlace extends Module {
         ticks++;
         sequentialDone = false;
         placedThisTick = 0;
-        rotActions = 0;
+        rotated = 0;
+        actPending = false;
         attacked.values().removeIf(t -> ticks - t >= ATTACK_GAP);
 
         Set<BlockPos> current = footprint();
@@ -191,7 +214,22 @@ public class FeetPlace extends Module {
             return;
         }
 
-        if (cycle() > 0) delayTimer = TpsSync.scale(placeDelay.get());
+        actPending = true;
+    }
+
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (!actPending && !reactPending) return;
+
+        boolean fromTick = actPending;
+        actPending = false;
+        reactPending = false;
+        rotated = 0;
+
+        if (mc.player == null || mc.level == null) return;
+
+        int placed = cycle();
+        if (fromTick && placed > 0) delayTimer = TpsSync.scale(placeDelay.get());
     }
 
     @EventHandler
@@ -268,11 +306,21 @@ public class FeetPlace extends Module {
         Sequential mode = sequential.get();
         boolean sequentialRun = mode == Sequential.Strong || (mode == Sequential.Strict && !sequentialDone);
 
-        if (sequentialRun || (opened && packetReaction.get())) sequentialDone = cycle() > 0;
+        if (!sequentialRun && !(opened && packetReaction.get())) return;
+
+        if (rotate.get()) {
+            reactPending = true;
+            sequentialDone = true;
+        } else {
+            sequentialDone = cycle() > 0;
+        }
     }
 
     private void onCrystalSpawn() {
-        if (instant.get() && crystalHandling.get() == CrystalHandling.Attack) cycle();
+        if (!instant.get() || crystalHandling.get() != CrystalHandling.Attack) return;
+
+        if (rotate.get()) reactPending = true;
+        else cycle();
     }
 
     private void trackDamage() {
@@ -323,6 +371,15 @@ public class FeetPlace extends Module {
     private boolean canAct() {
         if (mc.player.isPassenger() || (onlyOnGround.get() && !mc.player.onGround())) return false;
         return multitask.get() || !mc.player.isUsingItem();
+    }
+
+    private boolean canRotateAgain() {
+        if (!rotate.get()) return true;
+        return RotationManager.isSilentRotationMode() ? rotated < rotateActions.get() : rotated == 0;
+    }
+
+    private void afterAction() {
+        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
     }
 
     private int cycle() {
@@ -457,7 +514,7 @@ public class FeetPlace extends Module {
         int sweepSkipped = 0;
 
         for (BlockPos pos : order) {
-            if (placed >= budget || (rotate.get() && rotActions >= rotateActions.get())) break;
+            if (placed >= budget || !canRotateAgain()) break;
 
             Long previous = lastAttempt.get(pos);
             if (previous != null && now - previous < gap) continue;
@@ -468,6 +525,7 @@ public class FeetPlace extends Module {
             }
 
             if (blockedByEntity(pos) || !handleCrystals(pos)) continue;
+            if (!canRotateAgain()) break;
 
             BlockPos place = pos;
             if (!airplace.get() && !hasSupport(pos)) {
@@ -481,10 +539,9 @@ public class FeetPlace extends Module {
             }
             if (!reachable(place)) continue;
 
-            if (BlockUtils.place(place, blocks, rotate.get(), 50, true, true, true)) {
+            if (placeBlock(place, blocks)) {
                 lastAttempt.put(place, now);
                 placed++;
-                if (rotate.get()) rotActions++;
                 lastPlaceTick = ticks;
 
                 int[] record = attempts.computeIfAbsent(pos, key -> new int[2]);
@@ -504,6 +561,70 @@ public class FeetPlace extends Module {
         return placed;
     }
 
+    private boolean placeBlock(BlockPos pos, FindItemResult item) {
+        Placement placement = findPlacement(pos);
+        if (placement == null) return false;
+
+        if (rotate.get()) {
+            if (!canRotateAgain()) return false;
+            if (!RotationManager.get().requestRotation(RotationManager.getRotationsToPosition(placement.hit()), ROTATION_PRIORITY)) return false;
+            rotated++;
+        }
+
+        boolean offhand = item.isOffhand();
+        InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+
+        if (!offhand) InvUtils.swap(item.slot(), true);
+
+        mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
+            placement.hit(), placement.face(), placement.neighbour(), false
+        ));
+        mc.player.swing(hand);
+
+        if (!offhand) InvUtils.swapBack();
+
+        afterAction();
+        return true;
+    }
+
+    private Placement findPlacement(BlockPos pos) {
+        Vec3 eyes = mc.player.getEyePosition();
+        Placement best = null;
+        double bestDistance = Double.MAX_VALUE;
+
+        for (Direction d : Direction.values()) {
+            BlockPos neighbour = pos.relative(d);
+            BlockState state = mc.level.getBlockState(neighbour);
+            if (state.canBeReplaced() || isClickable(state)) continue;
+
+            Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            double distance = eyes.distanceToSqr(hit);
+
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = new Placement(neighbour, d.getOpposite(), hit);
+            }
+        }
+
+        if (best == null && airplace.get()) {
+            best = new Placement(pos, Direction.UP, Vec3.atCenterOf(pos));
+        }
+
+        return best;
+    }
+
+    private boolean isClickable(BlockState state) {
+        Block block = state.getBlock();
+        return block instanceof EntityBlock
+            || block instanceof CraftingTableBlock
+            || block instanceof AnvilBlock
+            || block instanceof DoorBlock
+            || block instanceof TrapDoorBlock
+            || block instanceof FenceGateBlock
+            || block instanceof ButtonBlock
+            || block instanceof LeverBlock;
+    }
+
     private boolean handleCrystals(BlockPos pos) {
         if (crystalHandling.get() == CrystalHandling.Off) return true;
 
@@ -513,8 +634,7 @@ public class FeetPlace extends Module {
             if (last != null && ticks - last < ATTACK_GAP) continue;
             if (mc.player.distanceTo(crystal) > mc.player.entityInteractionRange() - 0.1) return false;
 
-            if (rotate.get() && rotActions >= rotateActions.get()) return false;
-            attack(crystal);
+            if (!attack(crystal)) return false;
             attacked.put(crystal.getId(), ticks);
             if (!instant.get()) return false;
         }
@@ -522,16 +642,19 @@ public class FeetPlace extends Module {
         return true;
     }
 
-    private void attack(EndCrystal crystal) {
-        log("attack crystal " + crystal.blockPosition().toShortString());
-        if (rotate.get()) rotActions++;
-        Runnable action = () -> {
-            mc.gameMode.attack(mc.player, crystal);
-            mc.player.swing(InteractionHand.MAIN_HAND);
-        };
+    private boolean attack(EndCrystal crystal) {
+        if (rotate.get()) {
+            if (!canRotateAgain()) return false;
+            if (!RotationManager.get().requestRotation(RotationManager.getRotationsToEntity(crystal), ROTATION_PRIORITY)) return false;
+            rotated++;
+        }
 
-        if (rotate.get()) Rotations.rotate(Rotations.getYaw(crystal), Rotations.getPitch(crystal), 50, action);
-        else action.run();
+        log("attack crystal " + crystal.blockPosition().toShortString());
+        mc.gameMode.attack(mc.player, crystal);
+        mc.player.swing(InteractionHand.MAIN_HAND);
+
+        afterAction();
+        return true;
     }
 
     private boolean primary(BlockPos pos, BlockPos origin) {

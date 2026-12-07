@@ -1,6 +1,8 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
@@ -15,10 +17,22 @@ import net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.level.block.AnvilBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CraftingTableBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.LeverBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -65,10 +79,13 @@ public class Blocker extends Module {
 
     private record Damage(float value, long time) {}
 
+    private record Placement(BlockPos neighbour, Direction face, Vec3 hit) {}
+
     private static final Direction[] SIDES = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
     private static final long DESTROY_MS = 150;
     private static final long STALE_MS = 5000;
     private static final long OWN_MINING_MS = 10000;
+    private static final int ROTATION_PRIORITY = 180;
 
     // Packets arrive on the network thread, so these must be thread-safe.
     private final Map<BlockPos, Damage> progress = new ConcurrentHashMap<>();
@@ -76,7 +93,8 @@ public class Blocker extends Module {
 
     private volatile BlockPos ownMining;
     private volatile long ownMiningTime;
-    private int timer;
+    private int timer, rotated;
+    private boolean actPending;
 
     public Blocker() {
         super(AddonTemplate.CATEGORY, "blocker", "Blocks offsets to prevent crystal damage.");
@@ -92,7 +110,13 @@ public class Blocker extends Module {
         progress.clear();
         destroyed.clear();
         ownMining = null;
-        timer = 0;
+        timer = rotated = 0;
+        actPending = false;
+    }
+
+    @Override
+    public void onDeactivate() {
+        actPending = false;
     }
 
     private boolean isOwnMining(BlockPos pos) {
@@ -141,6 +165,7 @@ public class Blocker extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
+        actPending = false;
         if (mc.player == null || mc.level == null) return;
 
         long now = System.currentTimeMillis();
@@ -152,18 +177,96 @@ public class Blocker extends Module {
             return;
         }
 
+        actPending = true;
+    }
+
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (!actPending) return;
+        actPending = false;
+        rotated = 0;
+
+        if (mc.player == null || mc.level == null) return;
+
         FindItemResult item = InvUtils.findInHotbar(stack ->
             stack.getItem() instanceof BlockItem bi && blocks.get().contains(bi.getBlock()));
         if (!item.found()) return;
 
         int placed = 0;
         for (BlockPos pos : getPlacements()) {
-            if (placed >= perTick.get()) break;
+            if (placed >= perTick.get() || !canRotateAgain()) break;
             if (!BlockUtils.canPlace(pos)) continue;
-            if (BlockUtils.place(pos, item, rotate.get(), 50)) placed++;
+            if (place(pos, item)) placed++;
         }
 
         if (placed > 0) timer = delay.get();
+    }
+
+    private boolean canRotateAgain() {
+        return !rotate.get() || RotationManager.isSilentRotationMode() || rotated == 0;
+    }
+
+    private void afterAction() {
+        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
+
+    private boolean place(BlockPos pos, FindItemResult item) {
+        Placement placement = findPlacement(pos);
+        if (placement == null) return false;
+
+        if (rotate.get()) {
+            if (!RotationManager.get().requestRotation(RotationManager.getRotationsToPosition(placement.hit()), ROTATION_PRIORITY)) return false;
+            rotated++;
+        }
+
+        boolean offhand = item.isOffhand();
+        InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+
+        if (!offhand) InvUtils.swap(item.slot(), true);
+
+        mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
+            placement.hit(), placement.face(), placement.neighbour(), false
+        ));
+        mc.player.swing(hand);
+
+        if (!offhand) InvUtils.swapBack();
+
+        afterAction();
+        return true;
+    }
+
+    private Placement findPlacement(BlockPos pos) {
+        Vec3 eyes = mc.player.getEyePosition();
+        Placement best = null;
+        double bestDistance = Double.MAX_VALUE;
+
+        for (Direction d : Direction.values()) {
+            BlockPos neighbour = pos.relative(d);
+            BlockState state = mc.level.getBlockState(neighbour);
+            if (state.canBeReplaced() || isClickable(state)) continue;
+
+            Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            double distance = eyes.distanceToSqr(hit);
+
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = new Placement(neighbour, d.getOpposite(), hit);
+            }
+        }
+
+        return best;
+    }
+
+    private boolean isClickable(BlockState state) {
+        Block block = state.getBlock();
+        return block instanceof EntityBlock
+            || block instanceof CraftingTableBlock
+            || block instanceof AnvilBlock
+            || block instanceof DoorBlock
+            || block instanceof TrapDoorBlock
+            || block instanceof FenceGateBlock
+            || block instanceof ButtonBlock
+            || block instanceof LeverBlock;
     }
 
     private boolean triggered(BlockPos pos) {

@@ -1,6 +1,8 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
@@ -11,8 +13,8 @@ import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
+import meteordevelopment.meteorclient.utils.world.TickRate;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -44,9 +46,9 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 
 public class AutoCrystal extends Module {
     public enum MineSync { Off, Priority, Only }
@@ -68,8 +70,11 @@ public class AutoCrystal extends Module {
         }
     }
 
+    private record Pick(BlockPos base, BlockHitResult hit, Eval eval) {}
+
     private static final EquipmentSlot[] ARMOR = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
     private static final Direction[] SUPPORT = {Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
+    private static final int ROTATION_PRIORITY = 130;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgPlace = settings.createGroup("Place");
@@ -87,6 +92,14 @@ public class AutoCrystal extends Module {
     private final Setting<Boolean> pauseEating = sgGeneral.add(new BoolSetting.Builder()
         .name("pause-eating").description("Pauses while using an item.")
         .defaultValue(true).build());
+
+    private final Setting<Boolean> pauseOnLag = sgGeneral.add(new BoolSetting.Builder()
+        .name("pause-on-lag").description("Pauses while the server is lagging or TPS is low.")
+        .defaultValue(true).build());
+
+    private final Setting<Double> minTps = sgGeneral.add(new DoubleSetting.Builder()
+        .name("min-tps").description("Pauses below this TPS. 0 disables the TPS check.")
+        .defaultValue(14.0).min(0).sliderMax(20).visible(pauseOnLag::get).build());
 
     private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
         .name("rotate").description("Rotates toward placements and crystals.")
@@ -139,25 +152,17 @@ public class AutoCrystal extends Module {
         .name("face-penalty").description("Damage handicap for crystals above the target's feet, so feet spots win ties.")
         .defaultValue(2.0).min(0).sliderMax(10).visible(place::get).build());
 
-    private final Setting<Boolean> placeObsidian = sgPlace.add(new BoolSetting.Builder()
-        .name("place-obsidian").description("Places obsidian near the target's feet when it enables a better crystal.")
+    private final Setting<Boolean> support = sgPlace.add(new BoolSetting.Builder()
+        .name("support").description("Places obsidian when no existing base can hold a crystal.")
         .defaultValue(true).visible(place::get).build());
 
-    private final Setting<Integer> obsidianDelay = sgPlace.add(new IntSetting.Builder()
-        .name("obsidian-delay").description("Ticks between obsidian placements.")
-        .defaultValue(1).min(0).sliderMax(10).visible(() -> place.get() && placeObsidian.get()).build());
-
-    private final Setting<Double> obsidianPenalty = sgPlace.add(new DoubleSetting.Builder()
-        .name("obsidian-penalty").description("Extra damage an obsidian spot needs over an existing base.")
-        .defaultValue(1.5).min(0).sliderMax(10).visible(() -> place.get() && placeObsidian.get()).build());
+    private final Setting<Integer> supportDelay = sgPlace.add(new IntSetting.Builder()
+        .name("support-delay").description("Ticks to wait after obsidian before the crystal. 0 places both at once.")
+        .defaultValue(1).min(0).sliderMax(5).visible(() -> place.get() && support.get()).build());
 
     private final Setting<Boolean> airPlace = sgPlace.add(new BoolSetting.Builder()
-        .name("air-place").description("Places obsidian with no adjacent block by clicking a face of an air block. Uses the same damage and range rules.")
-        .defaultValue(true).visible(() -> place.get() && placeObsidian.get()).build());
-
-    private final Setting<Double> obsidianMinDamage = sgPlace.add(new DoubleSetting.Builder()
-        .name("obsidian-min-damage").description("Minimum damage the crystal must deal for obsidian to be placed. Kills and pops always qualify.")
-        .defaultValue(6.0).min(0).sliderMax(20).visible(() -> place.get() && placeObsidian.get()).build());
+        .name("air-place").description("Places obsidian in midair by clicking an air block's face. Works on webbed targets.")
+        .defaultValue(true).visible(() -> place.get() && support.get()).build());
 
     private final Setting<Boolean> facePlace = sgPlace.add(new BoolSetting.Builder()
         .name("face-place").description("Drops minimum damage to 0.6 on low health, weak armor or portals.")
@@ -217,12 +222,15 @@ public class AutoCrystal extends Module {
         .name("debug").description("Prints why nothing was placed.")
         .defaultValue(false).build());
 
-    private final Set<Integer> attacked = new HashSet<>();
+    private final Map<Integer, Integer> broken = new HashMap<>();
+    private final Map<BlockPos, Integer> ownPlaced = new HashMap<>();
     private final List<LivingEntity> targets = new ArrayList<>();
     private final List<Player> friends = new ArrayList<>();
+    private final List<Integer> instantQueue = new ArrayList<>();
     private LivingEntity forcedTarget;
-    private BlockPos forcedPos, renderPos;
-    private int ticks, lastPlace, lastBreak, forcedTick, lastForced, renderTick, lastObby;
+    private BlockPos forcedPos, renderPos, placingPos;
+    private int ticks, lastPlace, lastBreak, forcedTick, lastForced, renderTick, placingTimer, rotated;
+    private boolean placing, actPending, reactPending;
     private BlockPos lastMined;
     private Player lastMineTarget;
     private int lastMineTick;
@@ -234,45 +242,88 @@ public class AutoCrystal extends Module {
 
     @Override
     public void onActivate() {
-        attacked.clear();
+        broken.clear();
+        ownPlaced.clear();
         targets.clear();
         friends.clear();
+        instantQueue.clear();
         forcedTarget = null;
-        forcedPos = renderPos = null;
+        forcedPos = renderPos = placingPos = null;
         lastMined = null;
         lastMineTarget = null;
+        placing = actPending = reactPending = false;
         why = "none";
-        ticks = lastPlace = lastBreak = forcedTick = lastForced = renderTick = lastMineTick = lastObby = 0;
+        ticks = lastPlace = lastBreak = forcedTick = lastForced = renderTick = lastMineTick = placingTimer = rotated = 0;
+    }
+
+    @Override
+    public void onDeactivate() {
+        actPending = reactPending = false;
+        instantQueue.clear();
+        ownPlaced.clear();
     }
 
     public void onSurroundBroken(BlockPos pos, Player player) {
-        if (mc.player == null || mc.level == null || mineSync.get() == MineSync.Off) return;
+        if (mc.player == null || mc.level == null || mineSync.get() == MineSync.Off || lagging()) return;
         if (pos.equals(forcedPos) && ticks - forcedTick < 5) return;
 
         refreshTargets();
         forcedPos = pos.immutable();
         forcedTarget = player;
         forcedTick = ticks;
-        handleForced();
+
+        if (rotate.get()) reactPending = true;
+        else handleForced();
     }
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
+        actPending = false;
         if (mc.player == null || mc.level == null) return;
 
         ticks++;
-        attacked.clear();
+        broken.values().removeIf(t -> ticks - t >= 3);
+        ownPlaced.values().removeIf(t -> ticks - t > 40);
+        if (placing && --placingTimer <= 0) placing = false;
         trackMine();
 
-        if (pauseEating.get() && mc.player.isUsingItem()) return;
+        if (lagging() || (pauseEating.get() && mc.player.isUsingItem())) return;
 
         refreshTargets();
+        actPending = true;
+    }
+
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (!actPending && !reactPending) return;
+
+        boolean full = actPending;
+        actPending = false;
+        reactPending = false;
+        rotated = 0;
+
+        if (mc.player == null || mc.level == null) {
+            instantQueue.clear();
+            return;
+        }
+
+        if (lagging() || (pauseEating.get() && mc.player.isUsingItem())) {
+            instantQueue.clear();
+            return;
+        }
+
+        List<Integer> ids = new ArrayList<>(instantQueue);
+        instantQueue.clear();
+        for (int id : ids) instantBreak(id);
 
         if (forcedPos != null) handleForced();
-        if (targets.isEmpty()) return;
+
+        if (!full || targets.isEmpty()) return;
 
         if (breakCrystals.get() && ticks - lastBreak >= TpsSync.scale(breakDelay.get())) breakBest();
-        if (place.get() && mineSync.get() != MineSync.Only && ticks - lastPlace >= TpsSync.scale(placeDelay.get())) placeBest();
+        if (place.get() && mineSync.get() != MineSync.Only && !placing
+            && ticks - lastPlace >= TpsSync.scale(placeDelay.get())
+            && !(breakCrystals.get() && hasBreakable())) placeBest();
     }
 
     @EventHandler
@@ -280,9 +331,20 @@ public class AutoCrystal extends Module {
         if (mc.player == null || mc.level == null) return;
         Packet<?> packet = event.packet;
 
-        if (packet instanceof ClientboundAddEntityPacket spawn && instant.get()) {
+        if (packet instanceof ClientboundAddEntityPacket spawn) {
             int id = spawn.getId();
-            later(() -> instantBreak(id));
+            later(() -> {
+                if (!(mc.level.getEntity(id) instanceof EndCrystal crystal)) return;
+                if (placing && placingPos != null && crystal.blockPosition().equals(placingPos)) placing = false;
+                if (!instant.get()) return;
+
+                if (rotate.get()) {
+                    instantQueue.add(id);
+                    reactPending = true;
+                } else {
+                    instantBreak(id);
+                }
+            });
         } else if (packet instanceof ClientboundBlockUpdatePacket update && mineSync.get() != MineSync.Off) {
             BlockPos pos = update.getPos().immutable();
             if (!update.getBlockState().isAir()) return;
@@ -300,6 +362,35 @@ public class AutoCrystal extends Module {
         mc.execute(() -> mc.execute(() -> {
             if (isActive() && mc.player != null && mc.level != null) runnable.run();
         }));
+    }
+
+    private boolean canRotateAgain() {
+        return !rotate.get() || RotationManager.isSilentRotationMode() || rotated == 0;
+    }
+
+    private boolean rotateTo(float[] angles) {
+        if (!rotate.get()) return true;
+        if (!canRotateAgain()) return false;
+        if (!RotationManager.get().requestRotation(angles, ROTATION_PRIORITY)) return false;
+
+        rotated++;
+        return true;
+    }
+
+    private void afterAction() {
+        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
+
+    private boolean lagging() {
+        if (!pauseOnLag.get()) return false;
+
+        double tps = TickRate.INSTANCE.getTickRate();
+        return TickRate.INSTANCE.getTimeSinceLastTick() >= 1.0f || (tps > 0 && tps < minTps.get());
+    }
+
+    private boolean wasBroken(int id) {
+        Integer t = broken.get(id);
+        return t != null && ticks - t < 3;
     }
 
     private void trackMine() {
@@ -343,23 +434,18 @@ public class AutoCrystal extends Module {
     }
 
     private void handleForced() {
-        if (ticks - forcedTick > 10) {
-            forcedPos = null;
-            return;
-        }
-
-        if (crystalAt(forcedPos) != null) {
+        if (ticks - forcedTick > 10 || crystalAt(forcedPos) != null) {
             forcedPos = null;
             return;
         }
 
         BlockPos base = forcedPos.below();
-        if (ticks - lastForced < 2 || !canPlace(base)) return;
+        if (placing || ticks - lastForced < 2 || !canPlace(base)) return;
 
         BlockHitResult hit = null;
         if (!isBase(base)) {
-            if (!placeObsidian.get() || !InvUtils.findInHotbar(Items.OBSIDIAN).found()) return;
-            hit = obsidianHit(base, mc.player.getEyePosition());
+            if (!support.get() || !InvUtils.findInHotbar(Items.OBSIDIAN).found()) return;
+            hit = supportHit(base, mc.player.getEyePosition());
             if (hit == null) return;
         }
 
@@ -371,62 +457,57 @@ public class AutoCrystal extends Module {
 
     private void placeBest() {
         Vec3 eye = mc.player.getEyePosition();
+        why = "none";
+
+        Pick pick = scan(eye, false);
+        if (pick == null && support.get() && InvUtils.findInHotbar(Items.OBSIDIAN).found()) pick = scan(eye, true);
+
+        if (pick != null) {
+            if (placeCrystal(pick.base(), pick.hit())) lastPlace = ticks;
+        } else if (debug.get() && ticks % 20 == 0) {
+            info("no spot, last reject: %s", why);
+        }
+    }
+
+    private Pick scan(Vec3 eye, boolean sup) {
         BlockPos origin = BlockPos.containing(eye);
         int r = (int) Math.ceil(placeRange.get());
-        boolean obby = placeObsidian.get() && ticks - lastObby >= TpsSync.scale(obsidianDelay.get()) && InvUtils.findInHotbar(Items.OBSIDIAN).found();
-
-        BlockPos best = null;
-        BlockHitResult bestHit = null;
-        Eval bestEval = null;
-        int bases = 0, free = 0;
-        why = "none";
+        Pick best = null;
 
         for (int x = -r; x <= r; x++) {
             for (int y = -r; y <= r; y++) {
                 for (int z = -r; z <= r; z++) {
                     BlockPos base = origin.offset(x, y, z);
-                    boolean existing = isBase(base);
-                    if (!existing && !(obby && nearFeet(base))) continue;
+                    if (sup ? !(mc.level.getBlockState(base).canBeReplaced() && nearFeet(base)) : !isBase(base)) continue;
                     if (eye.distanceTo(Vec3.atCenterOf(base).add(0, 0.5, 0)) > placeRange.get()) continue;
-                    bases++;
 
                     Vec3 center = crystalCenter(base);
                     if (!nearTarget(center) || !canPlace(base)) continue;
 
                     BlockHitResult hit = null;
-                    if (!existing && (hit = obsidianHit(base, eye)) == null) continue;
-                    free++;
+                    if (sup && (hit = supportHit(base, eye)) == null) continue;
 
                     Eval eval = evaluate(center, true, Double.NaN, null);
                     if (eval == null) continue;
-                    if (!existing && eval.lethality() == Lethality.None && eval.damage() < obsidianMinDamage.get()) continue;
+                    if (center.y > eval.target().getY() + 0.5) eval = eval.biased(-facePenalty.get());
 
-                    double bias = 0;
-                    if (center.y > eval.target().getY() + 0.5) bias -= facePenalty.get();
-                    if (!existing) bias -= obsidianPenalty.get();
-                    eval = eval.biased(bias);
-
-                    if (eval.better(bestEval)) {
-                        best = base;
-                        bestHit = hit;
-                        bestEval = eval;
-                    }
+                    if (best == null || eval.better(best.eval())) best = new Pick(base, hit, eval);
                 }
             }
         }
 
-        if (best != null) {
-            if (placeCrystal(best, bestHit)) lastPlace = ticks;
-        } else if (debug.get() && ticks % 20 == 0) {
-            info("bases %d, placeable %d, last reject: %s", bases, free, why);
-        }
+        return best;
+    }
+
+    private List<EndCrystal> crystals() {
+        return mc.level.getEntitiesOfClass(EndCrystal.class, mc.player.getBoundingBox().inflate(breakRange.get() + 1));
     }
 
     private void breakBest() {
         EndCrystal best = null;
         Eval bestEval = null;
 
-        for (EndCrystal c : mc.level.getEntitiesOfClass(EndCrystal.class, mc.player.getBoundingBox().inflate(breakRange.get() + 1))) {
+        for (EndCrystal c : crystals()) {
             Eval eval = breakEval(c);
             if (eval != null && eval.better(bestEval)) {
                 best = c;
@@ -437,18 +518,26 @@ public class AutoCrystal extends Module {
         if (best != null) attack(best);
     }
 
+    private boolean hasBreakable() {
+        for (EndCrystal c : crystals()) {
+            if (breakEval(c) != null) return true;
+        }
+        return false;
+    }
+
     private void instantBreak(int id) {
-        if (!breakCrystals.get() || targets.isEmpty() || !(mc.level.getEntity(id) instanceof EndCrystal crystal)) return;
+        if (!breakCrystals.get() || targets.isEmpty() || lagging() || !(mc.level.getEntity(id) instanceof EndCrystal crystal)) return;
         if (pauseEating.get() && mc.player.isUsingItem()) return;
 
         if (breakEval(crystal) != null) attack(crystal);
     }
 
     private Eval breakEval(EndCrystal c) {
-        if (!c.isAlive() || attacked.contains(c.getId()) || c.tickCount < ticksExisted.get()) return null;
+        if (!c.isAlive() || wasBroken(c.getId()) || c.tickCount < ticksExisted.get()) return null;
         if (mc.player.getEyePosition().distanceTo(c.position()) > breakRange.get()) return null;
 
-        return evaluate(c.position(), false, Double.NaN, null);
+        boolean own = ownPlaced.containsKey(c.blockPosition());
+        return evaluate(c.position(), false, own ? 0.0 : Double.NaN, null);
     }
 
     private Eval evaluate(Vec3 center, boolean placing, double minOverride, LivingEntity only) {
@@ -562,17 +651,17 @@ public class AutoCrystal extends Module {
         return false;
     }
 
-    private void attack(EndCrystal crystal) {
-        attacked.add(crystal.getId());
+    private boolean attack(EndCrystal crystal) {
+        if (!rotateTo(RotationManager.getRotationsToEntity(crystal))) return false;
+
+        broken.put(crystal.getId(), ticks);
         lastBreak = ticks;
 
-        Runnable action = () -> {
-            mc.gameMode.attack(mc.player, crystal);
-            mc.player.swing(InteractionHand.MAIN_HAND);
-        };
+        mc.gameMode.attack(mc.player, crystal);
+        mc.player.swing(InteractionHand.MAIN_HAND);
 
-        if (rotate.get()) Rotations.rotate(Rotations.getYaw(crystal), Rotations.getPitch(crystal), 50, action);
-        else action.run();
+        afterAction();
+        return true;
     }
 
     private Runnable useAction(Item item, BlockHitResult hit) {
@@ -599,30 +688,41 @@ public class AutoCrystal extends Module {
         };
     }
 
-    private boolean placeCrystal(BlockPos base, BlockHitResult obbyHit) {
+    private boolean placeCrystal(BlockPos base, BlockHitResult supportHit) {
         Runnable crystal = useAction(Items.END_CRYSTAL, new BlockHitResult(Vec3.atCenterOf(base).add(0, 0.5, 0), Direction.UP, base, false));
         if (crystal == null) return false;
 
+        boolean sequential = supportHit != null && supportDelay.get() > 0;
         Runnable action = crystal;
-        if (obbyHit != null) {
-            Runnable obby = useAction(Items.OBSIDIAN, obbyHit);
+
+        if (supportHit != null) {
+            Runnable obby = useAction(Items.OBSIDIAN, supportHit);
             if (obby == null) return false;
-            action = () -> {
+            action = sequential ? obby : () -> {
                 obby.run();
                 crystal.run();
-                lastObby = ticks;
             };
         }
 
-        if (rotate.get()) Rotations.rotate(Rotations.getYaw(base), Rotations.getPitch(base), 50, action);
-        else action.run();
+        Vec3 aim = supportHit != null ? supportHit.getLocation() : Vec3.atCenterOf(base).add(0, 0.5, 0);
+        if (!rotateTo(RotationManager.getRotationsToPosition(aim))) return false;
 
-        renderPos = base.above();
-        renderTick = ticks;
+        action.run();
+        afterAction();
+
+        placing = true;
+        placingTimer = sequential ? supportDelay.get() : 2;
+        placingPos = sequential ? null : base.above();
+
+        if (!sequential) {
+            ownPlaced.put(base.above(), ticks);
+            renderPos = base.above();
+            renderTick = ticks;
+        }
         return true;
     }
 
-    private BlockHitResult obsidianHit(BlockPos pos, Vec3 eye) {
+    private BlockHitResult supportHit(BlockPos pos, Vec3 eye) {
         if (!mc.level.getBlockState(pos).canBeReplaced()) return null;
         if (!mc.level.getEntities((Entity) null, new AABB(pos)).isEmpty()) return null;
 
@@ -663,7 +763,7 @@ public class AutoCrystal extends Module {
         if (!mc.level.getBlockState(up).isAir()) return false;
 
         AABB box = new AABB(up.getX(), up.getY(), up.getZ(), up.getX() + 1, up.getY() + 2, up.getZ() + 1);
-        return mc.level.getEntities((Entity) null, box).isEmpty();
+        return mc.level.getEntities((Entity) null, box, e -> !e.isSpectator() && !(e instanceof EndCrystal && wasBroken(e.getId()))).isEmpty();
     }
 
     private EndCrystal crystalAt(BlockPos pos) {

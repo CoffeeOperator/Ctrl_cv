@@ -1,6 +1,8 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
 import meteordevelopment.meteorclient.events.entity.player.StartBreakingBlockEvent;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
@@ -15,7 +17,6 @@ import meteordevelopment.meteorclient.utils.misc.Keybind;
 import meteordevelopment.meteorclient.utils.misc.Pool;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
@@ -44,7 +45,9 @@ import java.util.function.Consumer;
 public class SpeedMinev1 extends Module {
     public enum SwapMode {None, Normal, Silent}
 
-    public enum RenderStyle {Grow, Static}
+    public enum RenderStyle {Grow, Smooth, Static}
+
+    public enum SmoothColorMode {Gradient, Custom}
 
     public enum FilterMode {Off, Whitelist, Blacklist}
 
@@ -52,6 +55,7 @@ public class SpeedMinev1 extends Module {
 
     private static final int LOCK_TICKS = 160;
     private static final int MAX_ATTEMPTS = 5;
+    private static final int ROTATION_PRIORITY = 150;
     private static final int[][] STOPS = {{150, 0, 0}, {215, 90, 0}, {0, 155, 40}};
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
@@ -262,6 +266,8 @@ public class SpeedMinev1 extends Module {
         .build()
     );
 
+    // ── Render settings ───────────────────────────────────────────────────────
+
     private final Setting<Boolean> render = sgRender.add(new BoolSetting.Builder()
         .name("render")
         .description("Renders mined blocks.")
@@ -269,17 +275,25 @@ public class SpeedMinev1 extends Module {
         .build()
     );
 
+    private final Setting<Boolean> respectBreakIndicators = sgRender.add(new BoolSetting.Builder()
+        .name("respect-break-indicators")
+        .description("Hides this render while Meteor's Break Indicators has packet-mine on. Turn off if blocks aren't drawn when it's active.")
+        .defaultValue(true)
+        .visible(render::get)
+        .build()
+    );
+
     private final Setting<RenderStyle> renderStyle = sgRender.add(new EnumSetting.Builder<RenderStyle>()
         .name("render-style")
-        .description("Grow expands a red-orange-green box from the center; Static draws a full block.")
-        .defaultValue(RenderStyle.Grow)
+        .description("Grow: animated HUD-style box. Smooth: box that eases out from the center with fill and color settings. Static: a full block.")
+        .defaultValue(RenderStyle.Smooth)
         .visible(render::get)
         .build()
     );
 
     private final Setting<ShapeMode> shapeMode = sgRender.add(new EnumSetting.Builder<ShapeMode>()
         .name("shape-mode")
-        .description("How shapes are rendered.")
+        .description("How shapes are rendered (sides = fill, lines = outline).")
         .defaultValue(ShapeMode.Both)
         .visible(render::get)
         .build()
@@ -287,21 +301,79 @@ public class SpeedMinev1 extends Module {
 
     private final Setting<Integer> growSideAlpha = sgRender.add(new IntSetting.Builder()
         .name("grow-side-alpha")
-        .description("Side alpha opacity for the expanding gradient box.")
+        .description("Fill opacity for Grow and Smooth gradient colors.")
         .defaultValue(75)
         .range(0, 255)
         .sliderRange(0, 255)
-        .visible(() -> render.get() && renderStyle.get() == RenderStyle.Grow)
+        .visible(() -> render.get() && renderStyle.get() != RenderStyle.Static)
         .build()
     );
 
     private final Setting<Integer> growLineAlpha = sgRender.add(new IntSetting.Builder()
         .name("grow-line-alpha")
-        .description("Line alpha opacity for the expanding gradient box.")
+        .description("Outline opacity for Grow and Smooth gradient colors.")
         .defaultValue(235)
         .range(0, 255)
         .sliderRange(0, 255)
-        .visible(() -> render.get() && renderStyle.get() == RenderStyle.Grow)
+        .visible(() -> render.get() && renderStyle.get() != RenderStyle.Static)
+        .build()
+    );
+
+    private final Setting<SmoothColorMode> smoothColorMode = sgRender.add(new EnumSetting.Builder<SmoothColorMode>()
+        .name("smooth-color-mode")
+        .description("Gradient: red-orange-green by progress. Custom: blends between your start and end colors.")
+        .defaultValue(SmoothColorMode.Gradient)
+        .visible(() -> render.get() && renderStyle.get() == RenderStyle.Smooth)
+        .build()
+    );
+
+    private final Setting<SettingColor> smoothStartSide = sgRender.add(new ColorSetting.Builder()
+        .name("smooth-start-side-color")
+        .description("Fill color at 0% progress.")
+        .defaultValue(new SettingColor(150, 0, 0, 60))
+        .visible(() -> render.get() && renderStyle.get() == RenderStyle.Smooth && smoothColorMode.get() == SmoothColorMode.Custom)
+        .build()
+    );
+
+    private final Setting<SettingColor> smoothStartLine = sgRender.add(new ColorSetting.Builder()
+        .name("smooth-start-line-color")
+        .description("Outline color at 0% progress.")
+        .defaultValue(new SettingColor(150, 0, 0, 255))
+        .visible(() -> render.get() && renderStyle.get() == RenderStyle.Smooth && smoothColorMode.get() == SmoothColorMode.Custom)
+        .build()
+    );
+
+    private final Setting<SettingColor> smoothEndSide = sgRender.add(new ColorSetting.Builder()
+        .name("smooth-end-side-color")
+        .description("Fill color at 100% progress.")
+        .defaultValue(new SettingColor(0, 155, 40, 60))
+        .visible(() -> render.get() && renderStyle.get() == RenderStyle.Smooth && smoothColorMode.get() == SmoothColorMode.Custom)
+        .build()
+    );
+
+    private final Setting<SettingColor> smoothEndLine = sgRender.add(new ColorSetting.Builder()
+        .name("smooth-end-line-color")
+        .description("Outline color at 100% progress.")
+        .defaultValue(new SettingColor(0, 155, 40, 255))
+        .visible(() -> render.get() && renderStyle.get() == RenderStyle.Smooth && smoothColorMode.get() == SmoothColorMode.Custom)
+        .build()
+    );
+
+    private final Setting<Boolean> smoothOutline = sgRender.add(new BoolSetting.Builder()
+        .name("smooth-outline")
+        .description("Draws a faint full-size outline around the block while it grows.")
+        .defaultValue(true)
+        .visible(() -> render.get() && renderStyle.get() == RenderStyle.Smooth)
+        .build()
+    );
+
+    private final Setting<Double> smoothSpeed = sgRender.add(new DoubleSetting.Builder()
+        .name("smooth-speed")
+        .description("How quickly the box catches up to real progress. Higher = snappier.")
+        .defaultValue(18.0)
+        .min(1.0)
+        .sliderRange(1.0, 40.0)
+        .visible(() -> render.get() && renderStyle.get() != RenderStyle.Static)
         .build()
     );
 
@@ -343,7 +415,11 @@ public class SpeedMinev1 extends Module {
     private final ConcurrentLinkedQueue<BlockPos> airUpdates = new ConcurrentLinkedQueue<>();
     private volatile boolean resetPending;
     private boolean normalSwapped;
+    private boolean actPending;
+    private int rotated;
     private int lastStartEventTick = -1000;
+
+    private double anim; // animation clock, seconds (advanced once per frame)
 
     public SpeedMinev1() {
         super(AddonTemplate.CATEGORY, "speed-mine-v1", "Packet miner with early Stop, TPS sync, silent swap and instant rebreak.");
@@ -361,8 +437,21 @@ public class SpeedMinev1 extends Module {
             Mth.clamp(alpha, 0, 255));
     }
 
+    private static Color withAlpha(Color c, int alpha) {
+        return new Color(c.r, c.g, c.b, Math.max(0, Math.min(255, alpha)));
+    }
+
+    private static Color lerp(Color c1, Color c2, double t) {
+        return new Color(
+            (int) (c1.r + (c2.r - c1.r) * t),
+            (int) (c1.g + (c2.g - c1.g) * t),
+            (int) (c1.b + (c2.b - c1.b) * t),
+            (int) (c1.a + (c2.a - c1.a) * t));
+    }
+
     @Override
     public void onDeactivate() {
+        actPending = false;
         clearTargets();
     }
 
@@ -409,6 +498,10 @@ public class SpeedMinev1 extends Module {
         return extraBreak.get();
     }
 
+    public boolean isRebreakHeld() {
+        return rebreak.get() && rebreakBind.get().isSet() && rebreakBind.get().isPressed();
+    }
+
     private boolean isInstant() {
         return rebreak.get() && rebreakMode.get() == RebreakMode.Instant;
     }
@@ -427,7 +520,13 @@ public class SpeedMinev1 extends Module {
         return tpsSync.get() ? Mth.clamp(TickRate.INSTANCE.getTickRate() / 20f, 0.05f, 1f) : 1f;
     }
 
-    private double anim; // animation clock, seconds
+    private boolean canRotateAgain() {
+        return RotationManager.isSilentRotationMode() || rotated == 0;
+    }
+
+    private void afterAction() {
+        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
 
     @EventHandler
     private void onStartBreakingBlock(StartBreakingBlockEvent event) {
@@ -486,6 +585,8 @@ public class SpeedMinev1 extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
+        actPending = false;
+
         if (resetPending) {
             resetPending = false;
             clearTargets();
@@ -505,8 +606,17 @@ public class SpeedMinev1 extends Module {
         });
 
         swapBackIfDone();
-        if (blocks.isEmpty()) return;
+        actPending = !blocks.isEmpty();
+    }
 
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (!actPending) return;
+        actPending = false;
+
+        if (mc.player == null || mc.level == null || blocks.isEmpty()) return;
+
+        rotated = 0;
         float scale = scale();
 
         for (MyBlock b : new ArrayList<>(blocks)) {
@@ -606,12 +716,21 @@ public class SpeedMinev1 extends Module {
 
     @EventHandler
     private void onRender(Render3DEvent event) {
-        if (!render.get()) return;
+        if (!render.get() || mc.level == null || mc.player == null) return;
 
-        BreakIndicators indicators = Modules.get().get(BreakIndicators.class);
-        boolean hide = indicators != null && indicators.isActive() && indicators.packetMine.get();
+        // Advance the shared animation clock once per frame, not once per block.
+        anim += event.frameTime;
 
-        for (MyBlock b : blocks) if (!hide || !b.mining) b.render(event);
+        boolean hide = false;
+        if (respectBreakIndicators.get()) {
+            BreakIndicators indicators = Modules.get().get(BreakIndicators.class);
+            hide = indicators != null && indicators.isActive() && indicators.packetMine.get();
+        }
+
+        for (MyBlock b : new ArrayList<>(blocks)) {
+            if (hide && b.mining) continue;
+            b.render(event);
+        }
     }
 
     public class MyBlock {
@@ -621,9 +740,13 @@ public class SpeedMinev1 extends Module {
         public Direction direction;
 
         public int timer, startTime, toolSlot, lastStopTick = -1000;
-        public int addedTick, stopTick = -1, rotateTick = -1, outTicks, attempts;
+        public int addedTick, stopTick = -1, outTicks, attempts;
         public boolean mining, stopSent, toolFound, broken, delayed, armed, breakPending, everBroke;
         public double progress, shown;
+
+        // Render smoothing: last per-tick gain and when it was applied
+        private double lastDelta;
+        private long lastTickNs;
 
         public MyBlock set(BlockPos pos, Direction dir) {
             blockPos = pos;
@@ -631,6 +754,8 @@ public class SpeedMinev1 extends Module {
             everBroke = false;
             attempts = 0;
             shown = 0;
+            lastDelta = 0;
+            lastTickNs = 0;
             addedTick = mc.player.tickCount;
             restart(mc.level.getBlockState(pos));
             return this;
@@ -648,9 +773,10 @@ public class SpeedMinev1 extends Module {
             breakPending = false;
             lastStopTick = -1000;
             stopTick = -1;
-            rotateTick = -1;
             outTicks = 0;
             progress = 0;
+            lastDelta = 0;
+            lastTickNs = 0;
             timer = noBreakDelay.get() ? 0 : delay.get();
             startTime = mc.player.tickCount;
         }
@@ -673,7 +799,10 @@ public class SpeedMinev1 extends Module {
             refreshTool();
             int slot = delayed || swapMode.get() == SwapMode.None || !toolFound
                 ? mc.player.getInventory().getSelectedSlot() : toolSlot;
-            progress += BlockUtils.getBreakDelta(slot, blockState) * scale;
+            double gain = BlockUtils.getBreakDelta(slot, blockState) * scale;
+            progress += gain;
+            lastDelta = gain;
+            lastTickNs = System.nanoTime();
         }
 
         private void resync() {
@@ -685,8 +814,9 @@ public class SpeedMinev1 extends Module {
             breakPending = false;
             lastStopTick = -1000;
             stopTick = -1;
-            rotateTick = -1;
             progress = 0;
+            lastDelta = 0;
+            lastTickNs = 0;
             timer = 0;
             startTime = mc.player.tickCount;
         }
@@ -774,15 +904,16 @@ public class SpeedMinev1 extends Module {
                 return;
             }
 
-            int now = mc.player.tickCount;
             if (rotate.get()) {
-                if (rotateTick < 0) rotateTick = now;
-                if (now - rotateTick < 3) {
-                    Rotations.rotate(Rotations.getYaw(blockPos), Rotations.getPitch(blockPos), 50, this::sendStart);
-                    return;
-                }
+                if (!canRotateAgain()) return;
+                if (!RotationManager.get().requestRotation(RotationManager.getRotationsToBlock(blockPos), ROTATION_PRIORITY)) return;
+                rotated++;
             }
             sendStart();
+            afterAction();
+
+            sendStart();
+            afterAction();
         }
 
         private void sendStart() {
@@ -791,7 +922,6 @@ public class SpeedMinev1 extends Module {
             mc.player.swing(InteractionHand.MAIN_HAND);
             parkOthers(this);
             startTime = mc.player.tickCount;
-            rotateTick = -1;
             stopTick = -1;
             mc.getConnection().send(new ServerboundPlayerActionPacket(
                 ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, blockPos, direction
@@ -821,73 +951,125 @@ public class SpeedMinev1 extends Module {
             ));
         }
 
-        @EventHandler
+        /** Progress 0..1 toward this block's own target, extrapolated up to one tick ahead. */
+        private double displayFraction() {
+            double p = progress;
+            if (mining && !broken && lastTickNs != 0) {
+                double part = Mth.clamp((System.nanoTime() - lastTickNs) / 50_000_000.0, 0, 1);
+                p += lastDelta * part;
+            }
+            return Mth.clamp(p / target(), 0, 1);
+        }
+
+        private void updateShown(Render3DEvent event) {
+            double goal = displayFraction();
+            shown += (goal - shown) * Math.min(1.0, event.frameTime * smoothSpeed.get());
+            if (Math.abs(goal - shown) < 0.002) shown = goal;
+        }
+
         public void render(Render3DEvent event) {
-            anim += event.frameTime;
+            RenderStyle style = renderStyle.get();
 
-            if (renderStyle.get() == RenderStyle.Grow) {
-                double goal = Math.min(1.0, progress / target());
-                shown += (goal - shown) * Math.min(1.0, event.frameTime * 18);
-                if (Math.abs(goal - shown) < 0.002) shown = goal;
-
-                double x = blockPos.getX(), y = blockPos.getY(), z = blockPos.getZ();
-                double cx = x + 0.5, cy = y + 0.5, cz = z + 0.5;
-
-                // Ease-out so the growth snaps fast then settles
-                double e = 1.0 - Math.pow(1.0 - shown, 3);
-                boolean done = shown >= 0.999;
-
-                // Pulse (0..1), faster once finished
-                double pulse = 0.5 + 0.5 * Math.sin(anim * (done ? 14 : 6));
-
-                Color base = gradient(shown, 255);
-                Color lineCol = done ? lerp(base, new Color(255, 255, 255, 255), pulse) : base;
-
-                // 1) Outer target wireframe: always full-size, high contrast, breathing alpha
-                event.renderer.box(x, y, z, x + 1, y + 1, z + 1,
-                    new Color(0, 0, 0, 0), a(base, (int) (110 + 100 * pulse)), ShapeMode.Lines, 0);
-
-                // 2) Growing shell: bright outline + denser fill
-                double half = Math.max(0.02, e / 2.0) - 0.002;
-                event.renderer.box(cx - half, cy - half, cz - half, cx + half, cy + half, cz + half,
-                    a(base, Math.min(255, growSideAlpha.get() + 40)), a(lineCol, 255),
-                    shapeMode.get(), 0);
-
-                // 3) Counter-pulsing inner core (opposite phase to the outer wireframe)
-                double core = half * (0.45 + 0.15 * (1.0 - pulse));
-                event.renderer.box(cx - core, cy - core, cz - core, cx + core, cy + core, cz + core,
-                    a(base, Math.min(255, (int) (growSideAlpha.get() * 0.9))),
-                    a(lineCol, 200), ShapeMode.Both, 0);
-
-                // 4) Corner brackets on the growing shell (HUD / targeting look)
-                double len = Math.max(0.04, half * 0.45);
-                Color tick = a(lineCol, 255);
-                for (int sx = -1; sx <= 1; sx += 2) {
-                    for (int sy = -1; sy <= 1; sy += 2) {
-                        for (int sz = -1; sz <= 1; sz += 2) {
-                            double px = cx + sx * half, py = cy + sy * half, pz = cz + sz * half;
-                            event.renderer.line(px, py, pz, px - sx * len, py, pz, tick);
-                            event.renderer.line(px, py, pz, px, py - sy * len, pz, tick);
-                            event.renderer.line(px, py, pz, px, py, pz - sz * len, tick);
-                        }
-                    }
-                }
-
-                // 5) Scan ring sweeping up the block while mining
-                if (!done) {
-                    double t = (anim * 1.6) % 1.0;
-                    double ry = y + t;
-                    int ringAlpha = (int) (255 * Math.sin(Math.PI * t));
-                    Color ring = a(base, ringAlpha);
-                    double e0 = 0.002, e1 = 1 - 0.002;
-                    event.renderer.line(x + e0, ry, z + e0, x + e1, ry, z + e0, ring);
-                    event.renderer.line(x + e1, ry, z + e0, x + e1, ry, z + e1, ring);
-                    event.renderer.line(x + e1, ry, z + e1, x + e0, ry, z + e1, ring);
-                    event.renderer.line(x + e0, ry, z + e1, x + e0, ry, z + e0, ring);
-                }
+            if (style == RenderStyle.Grow) {
+                renderGrow(event);
                 return;
             }
+            if (style == RenderStyle.Smooth) {
+                renderSmooth(event);
+                return;
+            }
+            renderStatic(event);
+        }
 
+        private void renderSmooth(Render3DEvent event) {
+            updateShown(event);
+
+            double x = blockPos.getX(), y = blockPos.getY(), z = blockPos.getZ();
+            double cx = x + 0.5, cy = y + 0.5, cz = z + 0.5;
+
+            Color sideCol, lineCol;
+            if (smoothColorMode.get() == SmoothColorMode.Custom) {
+                sideCol = lerp(smoothStartSide.get(), smoothEndSide.get(), shown);
+                lineCol = lerp(smoothStartLine.get(), smoothEndLine.get(), shown);
+            } else {
+                sideCol = gradient(shown, growSideAlpha.get());
+                lineCol = gradient(shown, growLineAlpha.get());
+            }
+
+            if (smoothOutline.get()) {
+                event.renderer.box(x, y, z, x + 1, y + 1, z + 1,
+                    new Color(0, 0, 0, 0), withAlpha(lineCol, Math.max(30, lineCol.a / 3)), ShapeMode.Lines, 0);
+            }
+
+            // Ease-out so growth is fast at first, then settles
+            double e = 1.0 - Math.pow(1.0 - shown, 3);
+            double half = Math.max(0.02, e / 2.0) - 0.002;
+
+            event.renderer.box(cx - half, cy - half, cz - half, cx + half, cy + half, cz + half,
+                sideCol, lineCol, shapeMode.get(), 0);
+        }
+
+        private void renderGrow(Render3DEvent event) {
+            updateShown(event);
+
+            double x = blockPos.getX(), y = blockPos.getY(), z = blockPos.getZ();
+            double cx = x + 0.5, cy = y + 0.5, cz = z + 0.5;
+
+            // Ease-out so the growth snaps fast then settles
+            double e = 1.0 - Math.pow(1.0 - shown, 3);
+            boolean done = shown >= 0.999;
+
+            // Pulse (0..1), faster once finished
+            double pulse = 0.5 + 0.5 * Math.sin(anim * (done ? 14 : 6));
+
+            Color base = gradient(shown, 255);
+            Color lineCol = done ? lerp(base, new Color(255, 255, 255, 255), pulse) : base;
+
+            // 1) Outer target wireframe: always full-size, high contrast, breathing alpha
+            event.renderer.box(x, y, z, x + 1, y + 1, z + 1,
+                new Color(0, 0, 0, 0), withAlpha(base, (int) (110 + 100 * pulse)), ShapeMode.Lines, 0);
+
+            // 2) Growing shell: bright outline + denser fill
+            double half = Math.max(0.02, e / 2.0) - 0.002;
+            event.renderer.box(cx - half, cy - half, cz - half, cx + half, cy + half, cz + half,
+                withAlpha(base, Math.min(255, growSideAlpha.get() + 40)), withAlpha(lineCol, 255),
+                shapeMode.get(), 0);
+
+            // 3) Counter-pulsing inner core (opposite phase to the outer wireframe)
+            double core = half * (0.45 + 0.15 * (1.0 - pulse));
+            event.renderer.box(cx - core, cy - core, cz - core, cx + core, cy + core, cz + core,
+                withAlpha(base, Math.min(255, (int) (growSideAlpha.get() * 0.9))),
+                withAlpha(lineCol, 200), ShapeMode.Both, 0);
+
+            // 4) Corner brackets on the growing shell (HUD / targeting look)
+            double len = Math.max(0.04, half * 0.45);
+            Color tick = withAlpha(lineCol, 255);
+            for (int sx = -1; sx <= 1; sx += 2) {
+                for (int sy = -1; sy <= 1; sy += 2) {
+                    for (int sz = -1; sz <= 1; sz += 2) {
+                        double px = cx + sx * half, py = cy + sy * half, pz = cz + sz * half;
+                        event.renderer.line(px, py, pz, px - sx * len, py, pz, tick);
+                        event.renderer.line(px, py, pz, px, py - sy * len, pz, tick);
+                        event.renderer.line(px, py, pz, px, py, pz - sz * len, tick);
+                    }
+                }
+            }
+
+            // 5) Scan ring sweeping up the block while mining
+            if (!done) {
+                double t = (anim * 1.6) % 1.0;
+                double ry = y + t;
+                int ringAlpha = (int) (255 * Math.sin(Math.PI * t));
+                Color ring = withAlpha(base, ringAlpha);
+                double e0 = 0.002, e1 = 1 - 0.002;
+                event.renderer.line(x + e0, ry, z + e0, x + e1, ry, z + e0, ring);
+                event.renderer.line(x + e1, ry, z + e0, x + e1, ry, z + e1, ring);
+                event.renderer.line(x + e1, ry, z + e1, x + e0, ry, z + e1, ring);
+                event.renderer.line(x + e0, ry, z + e1, x + e0, ry, z + e0, ring);
+            }
+        }
+
+        private void renderStatic(Render3DEvent event) {
             VoxelShape shape = mc.level.getBlockState(blockPos).getShape(mc.level, blockPos);
 
             double x1 = blockPos.getX(), y1 = blockPos.getY(), z1 = blockPos.getZ();
@@ -906,20 +1088,6 @@ public class SpeedMinev1 extends Module {
                 event.renderer.box(x1, y1, z1, x2, y2, z2, readySideColor.get(), readyLineColor.get(), shapeMode.get(), 0);
             else event.renderer.box(x1, y1, z1, x2, y2, z2, sideColor.get(), lineColor.get(), shapeMode.get(), 0);
         }
-
-
-        private static Color a(Color c, int alpha) {
-            return new Color(c.r, c.g, c.b, Math.max(0, Math.min(255, alpha)));
-        }
-
-        private static Color lerp(Color c1, Color c2, double t) {
-            return new Color(
-                (int) (c1.r + (c2.r - c1.r) * t),
-                (int) (c1.g + (c2.g - c1.g) * t),
-                (int) (c1.b + (c2.b - c1.b) * t),
-                (int) (c1.a + (c2.a - c1.a) * t));
-        }
-
     }
 
 }

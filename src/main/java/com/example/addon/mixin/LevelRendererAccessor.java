@@ -10,3 +10,4 @@ public interface LevelRendererAccessor {
     @Accessor("renderBuffers")
     RenderBuffers getRenderBuffers();
 }
+

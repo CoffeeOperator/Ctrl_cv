@@ -1,6 +1,9 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
+import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
@@ -18,6 +21,7 @@ import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.util.Mth;
@@ -25,20 +29,27 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.block.AnvilBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CraftingTableBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Half;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class AutoMine extends Module {
     public enum PushMode {Shulker, Piston}
@@ -84,9 +95,19 @@ public class AutoMine extends Module {
     private record Pending(BlockPos pos, Direction dir, int due) {
     }
 
+    private record Job(BlockPos pos, Item[] items, float[] angles, int expires) {
+    }
+
+    private record Placement(BlockPos neighbour, Direction face, Vec3 hit) {
+    }
+
     private static final Direction[] HORIZONTAL = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
     private static final int GRACE = 20;
     private static final int TRAP_PRIORITY = 1400;
+    private static final int STUCK_TICKS = 200;
+    private static final int BAN_TICKS = 100;
+    private static final int ROTATION_PRIORITY = 160;
+    private static final int JOB_LIFETIME = 5;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgTargets = settings.createGroup("Targets");
@@ -99,12 +120,8 @@ public class AutoMine extends Module {
         .defaultValue(6.0).min(0).sliderMax(10).build());
 
     private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
-        .name("rotate").description("Rotates toward the block before mining it.")
+        .name("rotate").description("Rotates when placing blocks. Mining rotation is handled by SpeedMinev1.")
         .defaultValue(true).build());
-
-    private final Setting<Boolean> raytrace = sgGeneral.add(new BoolSetting.Builder()
-        .name("raytrace").description("Rotates toward a visible point on the block.")
-        .defaultValue(false).visible(rotate::get).build());
 
     private final Setting<Boolean> strictDirection = sgGeneral.add(new BoolSetting.Builder()
         .name("strict-direction").description("Mines from a face you can actually see.")
@@ -277,12 +294,15 @@ public class AutoMine extends Module {
         .visible(() -> renderBlock.get() && shapeMode.get().lines()).build());
 
     private final List<Pending> pending = new ArrayList<>();
+    private final List<Job> jobs = new ArrayList<>();
+    private final Set<BlockPos> airSeen = ConcurrentHashMap.newKeySet();
+    private final Map<BlockPos, Integer> banned = new HashMap<>();
     private SpeedMinev1 speedMine;
     private Player target;
     private Kind primaryKind, secondaryKind;
     private BlockPos primaryPos, secondaryPos, recentSelf, crystalBase, crystalGate;
     private boolean trapped;
-    private int ticks, cooldown, pistonStage, primaryPriority, secondaryPriority, recentSelfTick, recentSelfPriority, crystalTick, startTick, lastBreakTick;
+    private int ticks, cooldown, pistonStage, primaryPriority, secondaryPriority, recentSelfTick, recentSelfPriority, crystalTick, startTick, lastBreakTick, rotated;
 
     public AutoMine() {
         super(AddonTemplate.CATEGORY, "automine", "Priority-based miner for enemy surrounds, burrows, traps, your own escape blocks and obsidian farming.");
@@ -291,16 +311,21 @@ public class AutoMine extends Module {
     @Override
     public void onActivate() {
         pending.clear();
+        jobs.clear();
+        airSeen.clear();
+        banned.clear();
         target = null;
         primaryKind = secondaryKind = null;
         primaryPos = secondaryPos = recentSelf = crystalBase = crystalGate = null;
         trapped = false;
-        ticks = cooldown = pistonStage = primaryPriority = secondaryPriority = recentSelfTick = recentSelfPriority = startTick = 0;
+        ticks = cooldown = pistonStage = primaryPriority = secondaryPriority = recentSelfTick = recentSelfPriority = startTick = rotated = 0;
         lastBreakTick = -100;
     }
 
     @Override
     public void onDeactivate() {
+        jobs.clear();
+
         SpeedMinev1 sm = Modules.get().get(SpeedMinev1.class);
         if (sm != null) {
             speedMine = sm;
@@ -320,6 +345,11 @@ public class AutoMine extends Module {
 
     public BlockPos getMinedPos() {
         return primaryKind == Kind.Feet ? primaryPos : null;
+    }
+
+    @EventHandler
+    private void onPacket(PacketEvent.Receive event) {
+        if (event.packet instanceof ClientboundBlockUpdatePacket p && p.getBlockState().isAir()) airSeen.add(p.getPos().immutable());
     }
 
     @EventHandler
@@ -361,6 +391,13 @@ public class AutoMine extends Module {
         BlockPos primary = c.primary != null ? c.primary : c.secondary;
         boolean fresh = ticks - startTick <= GRACE;
         boolean active = primaryPos != null && !air(primaryPos);
+
+        banned.values().removeIf(v -> v <= ticks);
+        if (active && ticks - startTick > STUCK_TICKS) {
+            banned.put(primaryPos, ticks + BAN_TICKS);
+            drop();
+            return;
+        }
 
         if (active && !fresh && !mining(primaryPos)) {
             release();
@@ -430,6 +467,105 @@ public class AutoMine extends Module {
         if (chatInfo.get()) info("Mining " + c.kind.name().toLowerCase() + " block.");
     }
 
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (jobs.isEmpty() || mc.player == null || mc.level == null) return;
+
+        rotated = 0;
+
+        Iterator<Job> it = jobs.iterator();
+        while (it.hasNext()) {
+            Job job = it.next();
+
+            if (ticks > job.expires()) {
+                it.remove();
+                continue;
+            }
+
+            if ((rotate.get() || job.angles() != null) && !canRotateAgain()) continue;
+
+            it.remove();
+            execute(job);
+        }
+    }
+
+    private boolean canRotateAgain() {
+        return RotationManager.isSilentRotationMode() || rotated == 0;
+    }
+
+    private void afterAction() {
+        if (RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
+
+    private void queue(BlockPos pos, float[] angles, Item... items) {
+        for (Job job : jobs) if (job.pos().equals(pos)) return;
+        jobs.add(new Job(pos.immutable(), items, angles, ticks + JOB_LIFETIME));
+    }
+
+    private void execute(Job job) {
+        if (!BlockUtils.canPlace(job.pos(), true)) return;
+
+        FindItemResult item = InvUtils.findInHotbar(job.items());
+        if (!item.found()) return;
+
+        Placement placement = findPlacement(job.pos());
+        if (placement == null) return;
+
+        if (rotate.get() || job.angles() != null) {
+            float[] angles = job.angles() != null ? job.angles() : RotationManager.getRotationsToPosition(placement.hit());
+            if (!RotationManager.get().requestRotation(angles, ROTATION_PRIORITY)) return;
+            rotated++;
+        }
+
+        boolean offhand = item.isOffhand();
+        InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+
+        if (!offhand) InvUtils.swap(item.slot(), true);
+
+        mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
+            placement.hit(), placement.face(), placement.neighbour(), false
+        ));
+        mc.player.swing(hand);
+
+        if (!offhand) InvUtils.swapBack();
+
+        afterAction();
+    }
+
+    private Placement findPlacement(BlockPos pos) {
+        Vec3 eyes = mc.player.getEyePosition();
+        Placement best = null;
+        double bestDistance = Double.MAX_VALUE;
+
+        for (Direction d : Direction.values()) {
+            BlockPos neighbour = pos.relative(d);
+            BlockState state = mc.level.getBlockState(neighbour);
+            if (state.canBeReplaced() || isClickable(state)) continue;
+
+            Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            double distance = eyes.distanceToSqr(hit);
+
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = new Placement(neighbour, d.getOpposite(), hit);
+            }
+        }
+
+        return best;
+    }
+
+    private boolean isClickable(BlockState state) {
+        Block block = state.getBlock();
+        return block instanceof EntityBlock
+            || block instanceof CraftingTableBlock
+            || block instanceof AnvilBlock
+            || block instanceof DoorBlock
+            || block instanceof TrapDoorBlock
+            || block instanceof FenceGateBlock
+            || block instanceof ButtonBlock
+            || block instanceof LeverBlock;
+    }
+
     private int secondaryDelay() {
         if (!dynamicDelay.get()) return 0;
 
@@ -437,15 +573,26 @@ public class AutoMine extends Module {
         return (int) Math.ceil((1f - elapsed) * 6f + 1.5f);
     }
 
+    private boolean broke(BlockPos pos) {
+        return pos != null && (air(pos) || airSeen.remove(pos));
+    }
+
     private boolean handleBroken() {
-        if (secondaryPos != null && air(secondaryPos)) {
+        boolean held = speedMine.isRebreakHeld();
+
+        if (secondaryPos != null && broke(secondaryPos) && !held) {
             lastBreakTick = ticks;
             speedMine.removeTarget(secondaryPos);
             secondaryPos = null;
             secondaryKind = null;
         }
 
-        if (primaryPos == null || !air(primaryPos)) return false;
+        if (primaryPos == null || !broke(primaryPos)) return false;
+
+        if (held) {
+            startTick = ticks;
+            return true;
+        }
 
         lastBreakTick = ticks;
         Kind kind = primaryKind;
@@ -832,6 +979,8 @@ public class AutoMine extends Module {
     }
 
     private boolean canMine(BlockPos pos) {
+        if (banned.getOrDefault(pos, 0) > ticks) return false;
+
         BlockState s = state(pos);
         if (s.isAir() || s.canBeReplaced() || s.is(Blocks.BEDROCK) || !BlockUtils.canBreak(pos)) return false;
 
@@ -856,9 +1005,7 @@ public class AutoMine extends Module {
 
     private void placeSupport(BlockPos pos) {
         if (!support.get() || !state(pos.below()).canBeReplaced()) return;
-
-        FindItemResult obby = InvUtils.findInHotbar(Items.OBSIDIAN);
-        if (obby.found()) BlockUtils.place(pos.below(), obby, rotate.get(), 0, true);
+        queue(pos.below(), null, Items.OBSIDIAN);
     }
 
     private void schedule(BlockPos pos, Direction dir, int delay) {
@@ -876,36 +1023,7 @@ public class AutoMine extends Module {
 
     private void start(BlockPos pos, Direction dir) {
         if (air(pos)) return;
-
-        Runnable add = () -> speedMine.addTarget(pos, dir);
-
-        if (!rotate.get()) {
-            add.run();
-            return;
-        }
-
-        Vec3 point = raytrace.get() ? visiblePoint(pos) : null;
-        if (point == null) point = Vec3.atCenterOf(pos);
-
-        Rotations.rotate(Rotations.getYaw(point), Rotations.getPitch(point), 100, add);
-    }
-
-    private Vec3 visiblePoint(BlockPos pos) {
-        Vec3 eye = mc.player.getEyePosition();
-        double[] offsets = {0.1, 0.5, 0.9};
-
-        for (double x : offsets) {
-            for (double y : offsets) {
-                for (double z : offsets) {
-                    Vec3 point = new Vec3(pos.getX() + x, pos.getY() + y, pos.getZ() + z);
-                    HitResult hit = mc.level.clip(new ClipContext(eye, point, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player));
-
-                    if (hit instanceof BlockHitResult block && block.getBlockPos().equals(pos)) return point;
-                }
-            }
-        }
-
-        return null;
+        speedMine.addTarget(pos, dir);
     }
 
     private void onBeforeStop(BlockPos pos) {
@@ -965,8 +1083,7 @@ public class AutoMine extends Module {
         BlockPos pos = cellsOf(t).iterator().next().above((int) Math.ceil(t.getBbHeight()));
         if (!state(pos).canBeReplaced() || !air(pos.above())) return;
 
-        FindItemResult obby = InvUtils.findInHotbar(Items.OBSIDIAN);
-        if (obby.found()) BlockUtils.place(pos, obby, rotate.get(), 0, true);
+        queue(pos, null, Items.OBSIDIAN);
     }
 
     private boolean placeCrystal(BlockPos base, BlockPos gate) {
@@ -1087,7 +1204,7 @@ public class AutoMine extends Module {
                 return true;
             }
 
-            Rotations.rotate(pushDir.getOpposite().toYRot(), 0, 50, () -> BlockUtils.place(pistonPos, piston, false, 0, true));
+            queue(pistonPos, new float[]{pushDir.getOpposite().toYRot(), 0}, Items.PISTON, Items.STICKY_PISTON);
             pistonStage = 1;
             return false;
         }
@@ -1102,7 +1219,8 @@ public class AutoMine extends Module {
             if (side == pushDir) continue;
             BlockPos redstonePos = pistonPos.relative(side);
 
-            if (state(redstonePos).canBeReplaced() && BlockUtils.place(redstonePos, redstone, rotate.get(), 0, true)) {
+            if (state(redstonePos).canBeReplaced() && findPlacement(redstonePos) != null) {
+                queue(redstonePos, null, Items.REDSTONE_BLOCK);
                 if (chatInfo.get()) info("Pushed player out of hole with piston.");
                 return true;
             }
@@ -1126,6 +1244,7 @@ public class AutoMine extends Module {
     }
 
     private void release() {
+        airSeen.clear();
         pending.clear();
 
         if (primaryPos != null) speedMine.removeTarget(primaryPos);

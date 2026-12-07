@@ -3,193 +3,112 @@ package com.example.addon.modules;
 import com.example.addon.AddonTemplate;
 import meteordevelopment.meteorclient.events.entity.player.PlayerMoveEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
-import meteordevelopment.meteorclient.settings.BoolSetting;
-import meteordevelopment.meteorclient.settings.DoubleSetting;
-import meteordevelopment.meteorclient.settings.Setting;
-import meteordevelopment.meteorclient.settings.SettingGroup;
+import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
-import meteordevelopment.meteorclient.utils.player.PlayerUtils;
+import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.world.Timer;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
+import net.minecraft.world.entity.MoverType;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
-
 public class HoleSnap extends Module {
-    private final SettingGroup sgGeneral = settings.getDefaultGroup();
+    private final SettingGroup sg = settings.getDefaultGroup();
 
-    private final Setting<Double> range = sgGeneral.add(new DoubleSetting.Builder()
-        .name("range")
-        .defaultValue(5.0)
-        .min(1.0)
-        .sliderMax(8.0)
-        .build()
-    );
+    private final Setting<Double> range = sg.add(new DoubleSetting.Builder().name("range").defaultValue(1.0).min(0.1).sliderMax(3).build());
+    private final Setting<Double> height = sg.add(new DoubleSetting.Builder().name("height").defaultValue(2.0).min(1).sliderMax(6).build());
+    private final Setting<Double> speed = sg.add(new DoubleSetting.Builder().name("speed").defaultValue(1.0).min(0.5).sliderMax(3).build());
+    private final Setting<Double> minPitch = sg.add(new DoubleSetting.Builder().name("min-pitch").description("0 = ignore.").defaultValue(0).min(0).sliderMax(90).build());
+    private final Setting<Boolean> autoDisable = sg.add(new BoolSetting.Builder().name("auto-disable").defaultValue(true).build());
+    private final Setting<Boolean> shift = sg.add(new BoolSetting.Builder().name("shift").defaultValue(false).build());
+    private final Setting<Integer> factor = sg.add(new IntSetting.Builder().name("factor").defaultValue(2).range(1, 6).visible(shift::get).build());
+    private final Setting<Integer> charge = sg.add(new IntSetting.Builder().name("charge").defaultValue(3).range(1, 16).visible(shift::get).build());
 
-    private final Setting<Boolean> doubles = sgGeneral.add(new BoolSetting.Builder()
-        .name("double-holes")
-        .defaultValue(true)
-        .build()
-    );
-
-    private final Setting<Boolean> quads = sgGeneral.add(new BoolSetting.Builder()
-        .name("quad-holes")
-        .defaultValue(true)
-        .build()
-    );
-
-    private final Setting<Double> speed = sgGeneral.add(new DoubleSetting.Builder()
-        .name("speed")
-        .defaultValue(0.2873)
-        .min(0.05)
-        .sliderMax(0.5)
-        .build()
-    );
-
-    private final List<Hole> holes = new ArrayList<>();
-    private Hole target;
+    private int chargeTicks;
+    private boolean shifting;
 
     public HoleSnap() {
-        super(AddonTemplate.CATEGORY, "hole-snap", "Pulls you toward the nearest safe hole.");
+        super(AddonTemplate.CATEGORY, "hole-snap", "Pushes you into holes as you go past them.");
     }
 
     @Override
-    public void onActivate() {
-        target = null;
+    public void onDeactivate() {
+        chargeTicks = 0;
+        shifting = false;
+        Modules.get().get(Timer.class).setOverride(Timer.OFF);
     }
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
-        if (mc.player == null || mc.level == null) return;
+        Timer timer = Modules.get().get(Timer.class);
+        boolean moving = mc.player.position().distanceToSqr(mc.player.xo, mc.player.yo, mc.player.zo) > 0;
 
-        holes.clear();
-        target = null;
-
-        int r = (int) Math.ceil(range.get());
-        BlockPos playerPos = mc.player.blockPosition();
-
-        for (int x = -r; x <= r; x++) {
-            for (int y = -r; y <= r; y++) {
-                for (int z = -r; z <= r; z++) {
-                    BlockPos blockPos = playerPos.offset(x, y, z);
-                    Hole hole = findHole(blockPos);
-                    if (hole != null) {
-                        holes.add(hole);
-                    }
-                }
-            }
+        if (shift.get() && moving && mc.player.onGround() && chargeTicks > 0 && findHole() != null) {
+            shifting = true;
+            chargeTicks--;
+            timer.setOverride(factor.get());
+        } else {
+            if (shifting) timer.setOverride(Timer.OFF);
+            shifting = false;
+            if (!moving || !shift.get()) chargeTicks = Math.min(charge.get(), chargeTicks + 1);
         }
-
-        if (holes.isEmpty()) return;
-
-        holes.sort(Comparator.comparingDouble(h -> mc.player.distanceToSqr(h.center)));
-        target = holes.get(0);
     }
 
     @EventHandler
-    private void onPlayerMove(PlayerMoveEvent event) {
-        if (target == null || mc.player == null) return;
-        if (mc.player.fallDistance >= 5.0f) return;
+    private void onMove(PlayerMoveEvent event) {
+        if (event.type != MoverType.SELF) return;
+        if (minPitch.get() > 0 && mc.player.getXRot() < minPitch.get()) return;
+
+        Vec3 target = findHole();
+        if (target == null) return;
 
         Vec3 pos = mc.player.position();
-        double diffX = target.center.x - pos.x;
-        double diffZ = target.center.z - pos.z;
-        double distSq = diffX * diffX + diffZ * diffZ;
+        double dx = target.x - pos.x, dz = target.z - pos.z;
+        double dist = Math.hypot(dx, dz);
 
-        if (distSq < 0.001) return;
-
-        double dist = Math.sqrt(distSq);
-        double moveX = (diffX / dist) * Math.min(speed.get(), dist);
-        double moveZ = (diffZ / dist) * Math.min(speed.get(), dist);
-
-        Vec3 motion = mc.player.getDeltaMovement();
-        mc.player.setDeltaMovement(moveX, motion.y, moveZ);
-    }
-
-    private Hole findHole(BlockPos pos) {
-        if (mc.level == null) return null;
-        if (!mc.level.getBlockState(pos).isAir()) return null;
-        if (!mc.level.getBlockState(pos.above()).isAir()) return null;
-        if (!mc.level.getBlockState(pos.above(2)).isAir()) return null;
-
-        if (!PlayerUtils.isWithin(Vec3.atBottomCenterOf(pos), range.get())) return null;
-
-        if (isSafeSingle(pos)) {
-            return new Hole(Vec3.atBottomCenterOf(pos));
+        if (dist < 0.01 && mc.player.getY() - target.y < 0.1) {
+            if (autoDisable.get()) toggle();
+            return;
         }
 
-        if (doubles.get()) {
-            BlockPos xPos = pos.offset(1, 0, 0);
-            if (isColumnClear(xPos) && isSafeDouble(pos, xPos, Direction.EAST)) {
-                return new Hole(Vec3.atBottomCenterOf(pos).add(0.5, 0, 0));
-            }
-
-            BlockPos zPos = pos.offset(0, 0, 1);
-            if (isColumnClear(zPos) && isSafeDouble(pos, zPos, Direction.SOUTH)) {
-                return new Hole(Vec3.atBottomCenterOf(pos).add(0, 0, 0.5));
-            }
-        }
-
-        if (quads.get()) {
-            BlockPos xPos = pos.offset(1, 0, 0);
-            BlockPos zPos = pos.offset(0, 0, 1);
-            BlockPos xzPos = pos.offset(1, 0, 1);
-
-            if (isColumnClear(xPos) && isColumnClear(zPos) && isColumnClear(xzPos) && isSafeQuad(pos)) {
-                return new Hole(Vec3.atBottomCenterOf(pos).add(0.5, 0, 0.5));
-            }
-        }
-
-        return null;
+        double step = Math.min(0.2873 * speed.get(), dist);
+        event.movement = new Vec3(dx / dist * step, event.movement.y, dz / dist * step);
     }
 
-    private boolean isColumnClear(BlockPos pos) {
-        if (mc.level == null) return false;
-        return mc.level.getBlockState(pos).isAir()
-            && mc.level.getBlockState(pos.above()).isAir()
-            && mc.level.getBlockState(pos.above(2)).isAir();
-    }
+    private Vec3 findHole() {
+        BlockPos base = mc.player.blockPosition();
+        int r = (int) Math.ceil(range.get()), h = (int) Math.ceil(height.get());
+        Vec3 pos = mc.player.position();
+        Vec3 best = null;
+        double bestDist = Double.MAX_VALUE;
 
-    private boolean isSafeSingle(BlockPos pos) {
-        for (Direction dir : Direction.values()) {
-            if (dir == Direction.UP) continue;
-            if (!isSafeBlock(pos.relative(dir))) return false;
+        for (int x = -r; x <= r; x++) for (int y = -h; y <= 0; y++) for (int z = -r; z <= r; z++) {
+            BlockPos p = base.offset(x, y, z);
+            if (p.getY() >= pos.y || !isHole(p)) continue;
+
+            Vec3 c = new Vec3(p.getX() + 0.5, p.getY(), p.getZ() + 0.5);
+            double d = Math.hypot(c.x - pos.x, c.z - pos.z);
+            if (d > range.get() || pos.y - c.y > height.get() || d >= bestDist) continue;
+            bestDist = d;
+            best = c;
         }
-        return true;
+        return best;
     }
 
-    private boolean isSafeDouble(BlockPos pos, BlockPos otherPos, Direction axis) {
-        for (Direction dir : Direction.values()) {
-            if (dir == Direction.UP || dir == axis) continue;
-            if (!isSafeBlock(pos.relative(dir))) return false;
-        }
-        for (Direction dir : Direction.values()) {
-            if (dir == Direction.UP || dir == axis.getOpposite()) continue;
-            if (!isSafeBlock(otherPos.relative(dir))) return false;
-        }
-        return true;
+    private boolean isHole(BlockPos p) {
+        if (!clear(p) || !clear(p.above()) || !clear(p.above(2))) return false;
+        return safe(p.below()) && safe(p.north()) && safe(p.south()) && safe(p.east()) && safe(p.west());
     }
 
-    private boolean isSafeQuad(BlockPos pos) {
-        BlockPos[] corners = { pos, pos.offset(1, 0, 0), pos.offset(0, 0, 1), pos.offset(1, 0, 1) };
-        for (BlockPos corner : corners) {
-            if (!isSafeBlock(corner.below())) return false;
-        }
-        if (!isSafeBlock(pos.north()) || !isSafeBlock(pos.west())) return false;
-        if (mc.level == null || !isSafeBlock(pos.offset(1, 0, 1).south()) || !isSafeBlock(pos.offset(1, 0, 1).east())) return false;
-        return true;
+    private boolean clear(BlockPos p) {
+        return mc.level.getBlockState(p).getCollisionShape(mc.level, p).isEmpty();
     }
 
-    private boolean isSafeBlock(BlockPos pos) {
-        if (mc.level == null) return false;
-        BlockState state = mc.level.getBlockState(pos);
-        return state.getBlock().getExplosionResistance() >= 600 && state.getBlock() != Blocks.AIR;
+    private boolean safe(BlockPos p) {
+        Block b = mc.level.getBlockState(p).getBlock();
+        return b == Blocks.BEDROCK || b == Blocks.OBSIDIAN || b == Blocks.CRYING_OBSIDIAN
+            || b == Blocks.NETHERITE_BLOCK || b == Blocks.RESPAWN_ANCHOR || b == Blocks.ENDER_CHEST;
     }
-
-    private record Hole(Vec3 center) {}
 }

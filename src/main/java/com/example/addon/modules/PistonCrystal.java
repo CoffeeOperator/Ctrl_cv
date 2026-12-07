@@ -1,632 +1,475 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
-import meteordevelopment.meteorclient.events.packets.PacketEvent;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Module;
-import meteordevelopment.meteorclient.utils.entity.EntityUtils;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
-import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
-import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
-import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
-import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
-import net.minecraft.network.protocol.game.ServerboundSwingPacket;
-import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
-import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.DirectionalBlock;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.piston.MovingPistonBlock;
+import net.minecraft.world.level.block.piston.PistonBaseBlock;
+import net.minecraft.world.level.block.piston.PistonHeadBlock;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.*;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 public class PistonCrystal extends Module {
-    public enum Power { Lever, RedstoneBlock }
-    private enum Stage { Place, Wait, Reset }
+    public enum Power { RedstoneBlock, Lever }
+    private enum Mode { NONE, ATTACK_ONLY, RUN }
 
-    private final SettingGroup sgGeneral = settings.getDefaultGroup();
+    private final SettingGroup sg = settings.getDefaultGroup();
     private final SettingGroup sgRender = settings.createGroup("Render");
 
-    private final Setting<Double> targetRange = sgGeneral.add(new DoubleSetting.Builder()
-        .name("target-range").description("Radius to scan for targets.")
-        .defaultValue(8.0).min(1.0).sliderMax(12.0).build());
+    private final Setting<Integer> delay = sg.add(new IntSetting.Builder().name("delay").defaultValue(500).range(0, 1000).sliderMax(1000).build());
+    private final Setting<Double> placeRange = sg.add(new DoubleSetting.Builder().name("place-range").defaultValue(4.5).range(0.1, 6).sliderMax(6).build());
+    private final Setting<Double> attackRange = sg.add(new DoubleSetting.Builder().name("attack-range").defaultValue(4).range(0.1, 6).sliderMax(6).build());
+    private final Setting<Double> targetRange = sg.add(new DoubleSetting.Builder().name("target-range").defaultValue(10).range(1, 20).sliderMax(20).build());
+    private final Setting<Power> power = sg.add(new EnumSetting.Builder<Power>().name("power").defaultValue(Power.RedstoneBlock).build());
+    private final Setting<Boolean> airPlace = sg.add(new BoolSetting.Builder().name("air-place").defaultValue(false).build());
+    private final Setting<Boolean> rotate = sg.add(new BoolSetting.Builder().name("rotate").defaultValue(true).build());
+    private final Setting<Integer> rotationPriority = sg.add(new IntSetting.Builder().name("rotation-priority").defaultValue(50).range(0, 100).sliderMax(100).visible(rotate::get).build());
+    private final Setting<Boolean> render = sgRender.add(new BoolSetting.Builder().name("render").defaultValue(true).build());
+    private final Setting<ShapeMode> shape = sgRender.add(new EnumSetting.Builder<ShapeMode>().name("shape-mode").defaultValue(ShapeMode.Both).build());
+    private final Setting<SettingColor> fill = sgRender.add(new ColorSetting.Builder().name("fill").defaultValue(new SettingColor(255, 0, 80, 40)).build());
+    private final Setting<SettingColor> line = sgRender.add(new ColorSetting.Builder().name("outline").defaultValue(new SettingColor(255, 0, 80, 200)).build());
 
-    private final Setting<Double> placeRange = sgGeneral.add(new DoubleSetting.Builder()
-        .name("place-range").description("Maximum placement reach.")
-        .defaultValue(5.0).min(1.0).sliderMax(6.0).build());
+    private record Plan(BlockPos crystal, BlockHitResult crystalHit, BlockPos piston, Direction facing, BlockHitResult pistonHit, BlockPos power, BlockHitResult powerHit) {}
+    private record Cand(BlockPos pos, Direction outward) {}
+    private record Pw(BlockPos pos, BlockHitResult hit) {}
 
-    private final Setting<Double> attackRange = sgGeneral.add(new DoubleSetting.Builder()
-        .name("attack-range").description("Maximum crystal attack reach.")
-        .defaultValue(5.0).min(1.0).sliderMax(6.0).build());
-
-    private final Setting<Power> power = sgGeneral.add(new EnumSetting.Builder<Power>()
-        .name("power").description("What powers the piston.")
-        .defaultValue(Power.Lever).build());
-
-    private final Setting<Boolean> fallback = sgGeneral.add(new BoolSetting.Builder()
-        .name("fallback").description("Uses the other power item if the chosen one is missing.")
-        .defaultValue(true).build());
-
-    private final Setting<Boolean> airPlace = sgGeneral.add(new BoolSetting.Builder()
-        .name("air-place").description("Places pistons and redstone blocks with no neighboring block.")
-        .defaultValue(true).build());
-
-    private final Setting<Boolean> sameTick = sgGeneral.add(new BoolSetting.Builder()
-        .name("same-tick").description("Places piston, crystal and power in one tick.")
-        .defaultValue(true).build());
-
-    private final Setting<Integer> forceDetonate = sgGeneral.add(new IntSetting.Builder()
-        .name("force-detonate").description("Ticks after powering before an unpushed crystal is detonated in place. 0 disables.")
-        .defaultValue(8).min(0).sliderMax(20).build());
-
-    private final Setting<Boolean> selfSafety = sgGeneral.add(new BoolSetting.Builder()
-        .name("self-safety").description("Skips setups and detonations that would drop you below min-health.")
-        .defaultValue(false).build());
-
-    private final Setting<Double> minHealth = sgGeneral.add(new DoubleSetting.Builder()
-        .name("min-health").description("Health you must keep after the estimated blast.")
-        .defaultValue(8.0).min(1.0).sliderMax(20.0).visible(selfSafety::get).build());
-
-    private final Setting<Integer> delay = sgGeneral.add(new IntSetting.Builder()
-        .name("delay").description("Ticks between cycles.")
-        .defaultValue(2).min(0).sliderMax(10).build());
-
-    private final Setting<Integer> swapSlot = sgGeneral.add(new IntSetting.Builder()
-        .name("swap-slot").description("Hotbar slot (1-9) for items pulled from the inventory.")
-        .defaultValue(9).min(1).max(9).build());
-
-    private final Setting<Boolean> placeSupport = sgGeneral.add(new BoolSetting.Builder()
-        .name("place-support").description("Places obsidian under the crystal if missing.")
-        .defaultValue(true).build());
-
-    private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
-        .name("rotate").description("Rotates toward blocks and crystals. Pistons always rotate.")
-        .defaultValue(true).build());
-
-    private final Setting<Boolean> autoDisable = sgGeneral.add(new BoolSetting.Builder()
-        .name("auto-disable").description("Turns off after one cycle.")
-        .defaultValue(false).build());
-
-    private final Setting<Boolean> chatInfo = sgGeneral.add(new BoolSetting.Builder()
-        .name("chat-info").description("Warns about missing items and blocked setups.")
-        .defaultValue(true).build());
-
-    private final Setting<Boolean> render = sgRender.add(new BoolSetting.Builder()
-        .name("render").description("Renders the planned positions.")
-        .defaultValue(true).build());
-
-    private final Setting<ShapeMode> shapeMode = sgRender.add(new EnumSetting.Builder<ShapeMode>()
-        .name("shape-mode").description("How shapes are rendered.")
-        .defaultValue(ShapeMode.Both).visible(render::get).build());
-
-    private final Setting<SettingColor> sideColor = sgRender.add(new ColorSetting.Builder()
-        .name("side-color").description("Side color.")
-        .defaultValue(new SettingColor(255, 80, 0, 60)).visible(render::get).build());
-
-    private final Setting<SettingColor> lineColor = sgRender.add(new ColorSetting.Builder()
-        .name("line-color").description("Line color.")
-        .defaultValue(new SettingColor(255, 80, 0, 255)).visible(render::get).build());
-
-    private volatile Stage stage = Stage.Place;
+    private final Map<BlockPos, Long> pendingCrystals = new HashMap<>();
+    private final Map<BlockPos, Long> boxes = new HashMap<>();
     private Player target;
-    private Direction outward, inward;
-    private BlockPos anchor, basePos, crystalPos, pistonPos, powerPos, breakPos;
-    private boolean planLever, breakStarted;
-    private int ticks, cooldown, stuck, waitTicks, breakTicks;
-    private int pistonSent = -100, crystalSent = -100, toggleTick = -100;
-    private double breakProgress;
+    private Plan plan;
+    private Mode mode = Mode.NONE;
+    private boolean rotatedThisTick;
+    private boolean pistonPlaced, crystalPlaced, powerPlaced, forceCrystal, wasBlocked;
+    private long cycleTime, forcedTime;
 
     public PistonCrystal() {
-        super(AddonTemplate.CATEGORY, "piston-crystal", "Pushes a crystal into the target with a lever or redstone block powered piston.");
+        super(AddonTemplate.CATEGORY, "piston-crystal", "Pushes crystals into enemies to explode them.");
     }
 
-    @Override
-    public void onActivate() {
-        clear();
-    }
+    @Override public void onActivate() { reset(); pendingCrystals.clear(); plan = null; target = null; mode = Mode.NONE; }
+    @Override public String getInfoString() { return target == null ? null : target.getGameProfile().name(); }
 
-    @Override
-    public void onDeactivate() {
-        clear();
-    }
+    private static Vec3 ctr(BlockPos p) { return Vec3.atCenterOf(p); }
 
-    private void clear() {
-        stage = Stage.Place;
-        target = null;
-        outward = inward = null;
-        anchor = basePos = crystalPos = pistonPos = powerPos = breakPos = null;
-        planLever = false;
-        cooldown = stuck = waitTicks = 0;
-        pistonSent = crystalSent = toggleTick = -100;
-    }
+    private void reset() { pistonPlaced = crystalPlaced = powerPlaced = false; }
 
-    @EventHandler
-    private void onTick(TickEvent.Pre event) {
-        if (mc.player == null || mc.level == null) return;
-        ticks++;
+    // ------------------------------------------------------------------
+    // Rotation helper
+    // ------------------------------------------------------------------
 
-        if (tickBreak()) return;
-        if (cooldown > 0) {
-            cooldown--;
-            return;
-        }
+    /**
+     * Asks the RotationManager for these angles. Returns true if the caller may go ahead with its action
+     * (the manager guarantees the rotation goes out before the action's packets). Returns false if it was
+     * rejected, or if a different rotation was already used this tick in non-silent mode (only one rotation
+     * can be sent per tick there, so the action is retried next tick).
+     */
+    private boolean rotateFor(float[] angles) {
+        RotationManager rm = RotationManager.get();
+        if (rm == null) return false;
 
-        if (target == null || !target.isAlive() || target.isRemoved() || target.distanceTo(mc.player) > targetRange.get()) {
-            clear();
-            target = findTarget();
-            if (target == null) return;
-        }
-
-        if (crystalPos != null && stage == Stage.Place && !target.blockPosition().equals(anchor)) crystalPos = null;
-
-        if (crystalPos == null && !plan()) {
-            if (chatInfo.get() && ticks % 40 == 0) warning("No valid setup around target (range, blocked spots, or no lever support).");
-            return;
-        }
-
-        switch (stage) {
-            case Place -> place();
-            case Wait -> waitForPush();
-            case Reset -> reset();
-        }
-    }
-
-    @EventHandler
-    private void onPacket(PacketEvent.Receive event) {
-        if (stage != Stage.Wait) return;
-        if (event.packet instanceof ClientboundMoveEntityPacket || event.packet instanceof ClientboundTeleportEntityPacket) {
-            mc.execute(this::detonate);
-        }
-    }
-
-    private Player findTarget() {
-        Player best = null;
-        double bestDist = targetRange.get();
-
-        for (Player p : mc.level.players()) {
-            if (p == mc.player || !p.isAlive() || p.isSpectator() || Friends.get().isFriend(p)) continue;
-            double d = p.distanceTo(mc.player);
-            if (d <= bestDist) {
-                bestDist = d;
-                best = p;
+        if (rotatedThisTick) {
+            if (RotationManager.isSilentRotationMode()) {
+                rm.flushActions();
+            } else {
+                var current = rm.getRequest();
+                boolean same = current != null && Arrays.equals(current.angles(), angles);
+                if (!same) return false;
+                return true;
             }
         }
 
-        return best;
-    }
-
-    private boolean plan() {
-        Vec3 eye = mc.player.getEyePosition();
-        BlockPos feet = target.blockPosition();
-        double best = Double.MAX_VALUE;
-        boolean found = false;
-
-        Item planned = powerItem();
-        if (planned == null) planned = Items.REDSTONE_BLOCK;
-
-        for (Direction out : Direction.Plane.HORIZONTAL) {
-            Direction in = out.getOpposite();
-            BlockPos push = feet.relative(out).above();
-            BlockPos crystal = feet.relative(out, 2).above();
-            BlockPos base = crystal.below();
-            BlockPos piston = feet.relative(out, 3).above();
-
-            if (!state(push).canBeReplaced() || !state(crystal).canBeReplaced()) continue;
-            if (!isBase(state(base)) && !(placeSupport.get() && state(base).canBeReplaced())) continue;
-
-            BlockState ps = state(piston);
-            if (!isPiston(ps, in) && !ps.canBeReplaced()) continue;
-
-            if (eye.distanceTo(Vec3.atCenterOf(piston)) > placeRange.get()) continue;
-            if (eye.distanceTo(Vec3.atCenterOf(crystal)) > placeRange.get()) continue;
-            if (selfSafety.get() && !safe(Vec3.atCenterOf(push))) continue;
-
-            boolean lever = planned == Items.LEVER;
-            BlockPos pw = findPowerSpot(piston, in, eye, lever);
-            if (pw == null && lever && has(Items.REDSTONE_BLOCK)) {
-                lever = false;
-                pw = findPowerSpot(piston, in, eye, false);
-            }
-            if (pw == null) continue;
-
-            double d = eye.distanceToSqr(Vec3.atCenterOf(crystal));
-            if (d < best) {
-                best = d;
-                found = true;
-                outward = out;
-                inward = in;
-                basePos = base;
-                crystalPos = crystal;
-                pistonPos = piston;
-                powerPos = pw;
-                planLever = lever;
-            }
-        }
-
-        if (!found) return false;
-        anchor = feet;
-        stage = Stage.Place;
+        if (!rm.requestRotation(angles, rotationPriority.get())) return false;
+        rotatedThisTick = true;
         return true;
     }
 
-    private BlockPos findPowerSpot(BlockPos piston, Direction in, Vec3 eye, boolean lever) {
-        BlockPos best = null;
-        double bestDist = Double.MAX_VALUE;
+    // ------------------------------------------------------------------
+    // Events
+    // ------------------------------------------------------------------
 
-        for (Direction d : Direction.values()) {
-            if (d == in) continue;
-            BlockPos p = piston.relative(d);
-            BlockState s = state(p);
-            boolean existing = s.is(Blocks.LEVER) || s.is(Blocks.REDSTONE_BLOCK);
-            if (!existing && !s.canBeReplaced()) continue;
+    @EventHandler
+    private void onTick(TickEvent.Pre e) {
+        mode = Mode.NONE;
+        rotatedThisTick = false;
+        if (mc.level == null || mc.player == null || mc.gameMode == null) return;
+        long now = System.currentTimeMillis();
+        pendingCrystals.values().removeIf(t -> t < now);
+        boxes.values().removeIf(t -> t < now);
 
-            double dist = eye.distanceTo(Vec3.atCenterOf(p));
-            if (dist > placeRange.get() || dist >= bestDist) continue;
-            if (!existing && lever && findHit(p, sup -> !sup.equals(piston), false) == null) continue;
+        Player next = selectTarget();
+        if (next != target) { plan = null; reset(); target = next; }
+        if (target == null) return;
 
-            best = p;
-            bestDist = dist;
+        Plan p = findPlan(target);
+        if (p == null) {
+            if (plan != null && powerPlaced && crystalPlaced && pendingCrystals.containsKey(plan.crystal)) mode = Mode.ATTACK_ONLY;
+            else { plan = null; reset(); }
+            return;
         }
-
-        return best;
+        plan = p;
+        mode = Mode.RUN;
     }
 
-    private void place() {
-        if (++stuck > 30) {
-            clear();
+    /** All rotating actions happen here, so the RotationManager can order rotation and packets correctly. */
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent e) {
+        Mode m = mode;
+        mode = Mode.NONE;
+        if (m == Mode.NONE || plan == null) return;
+        if (mc.level == null || mc.player == null || mc.gameMode == null) return;
+
+        if (m == Mode.ATTACK_ONLY) {
+            attack(false);
             return;
         }
 
-        BlockState ps = state(pistonPos);
-        if ((ps.is(Blocks.PISTON) || ps.is(Blocks.STICKY_PISTON)) && !isPiston(ps, inward)) {
-            startBreak(pistonPos);
-            return;
+        long now = System.currentTimeMillis();
+        if (pistonPlaced && crystalPlaced && powerPlaced && now - cycleTime >= delay.get()) {
+            if (power.get() != Power.Lever || toggleLever(false)) reset();
         }
-
-        boolean fast = sameTick.get();
-
-        if (!isBase(state(basePos))) {
-            if (!placeSupport.get() || !placeObsidian()) {
-                warn("obsidian");
-                return;
-            }
-            if (!fast) return;
-        }
-
-        if (!isPiston(ps, inward) && ticks - pistonSent >= 3) {
-            if (!placePiston()) {
-                warn("piston");
-                return;
-            }
-            pistonSent = ticks;
-            if (!fast) return;
-        }
-
-        if (crystalAt(crystalPos) == null && ticks - crystalSent >= 3) {
-            if (!state(crystalPos).canBeReplaced()) return;
-            if (!placeCrystal()) {
-                warn("end crystal");
-                return;
-            }
-            crystalSent = ticks;
-            if (!fast) return;
-        }
-
-        if (crystalAt(crystalPos) == null && ticks - crystalSent >= 3) return;
-
-        powerUp();
-    }
-
-    private void powerUp() {
-        BlockState s = state(powerPos);
-
-        if (s.is(Blocks.LEVER)) {
-            if (!s.getValue(BlockStateProperties.POWERED) && ticks - toggleTick >= 6) toggle(powerPos);
-        } else if (!s.is(Blocks.REDSTONE_BLOCK)) {
-            if (!placePower()) {
-                warn(planLever ? "lever" : "redstone block");
-                return;
-            }
-        }
-
-        stage = Stage.Wait;
-        waitTicks = 0;
-        stuck = 0;
-    }
-
-    private void waitForPush() {
-        waitTicks++;
-
-        BlockState s = state(powerPos);
-        if (s.is(Blocks.LEVER) && !s.getValue(BlockStateProperties.POWERED) && ticks - toggleTick >= 6) toggle(powerPos);
-
-        detonate();
-        if (stage != Stage.Wait) return;
-
-        int force = forceDetonate.get();
-        if (force > 0 && waitTicks >= force) {
-            EndCrystal crystal = crystalAt(crystalPos);
-            if (crystal != null) attack(crystal);
-            stage = Stage.Reset;
-        } else if (waitTicks > 20) {
-            stage = Stage.Reset;
+        if (isBlocked()) {
+            attack(true);
+            if (forceCrystal) placeCrystal(true);
+            wasBlocked = true;
+        } else {
+            if (wasBlocked) { reset(); wasBlocked = false; }
+            attack(false);
+            placePiston();
+            placePower();
+            placeCrystal(false);
         }
     }
 
-    private void detonate() {
-        if (stage != Stage.Wait || mc.player == null || mc.level == null || target == null) return;
-
-        EndCrystal crystal = pushedCrystal();
-        if (crystal == null) return;
-
-        stage = Stage.Reset;
-        attack(crystal);
+    @EventHandler
+    private void onRender(Render3DEvent e) {
+        if (!render.get()) return;
+        for (BlockPos pos : boxes.keySet()) e.renderer.box(pos, fill.get(), line.get(), shape.get(), 0);
     }
 
-    private void attack(EndCrystal crystal) {
-        if (selfSafety.get() && !safe(crystal.position())) return;
-        if (mc.player.getEyePosition().distanceTo(crystal.position()) > attackRange.get()) return;
+    // ------------------------------------------------------------------
+    // Targeting
+    // ------------------------------------------------------------------
 
-        Runnable action = () -> {
-            mc.gameMode.attack(mc.player, crystal);
+    private Player selectTarget() {
+        Player sel = null;
+        double best = targetRange.get();
+        for (Player c : mc.level.players()) {
+            if (c == mc.player || c.isSpectator() || c.getHealth() <= 0 || Friends.get().isFriend(c) || !hasArmor(c)) continue;
+            double d = mc.player.getEyePosition().distanceTo(c.position());
+            if (d <= best) { sel = c; best = d; }
+        }
+        return sel;
+    }
+
+    private boolean hasArmor(Player p) {
+        return !p.getItemBySlot(EquipmentSlot.HEAD).isEmpty() || !p.getItemBySlot(EquipmentSlot.CHEST).isEmpty()
+            || !p.getItemBySlot(EquipmentSlot.LEGS).isEmpty() || !p.getItemBySlot(EquipmentSlot.FEET).isEmpty();
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+    // ------------------------------------------------------------------
+
+    private void placePiston() {
+        if (pistonPlaced) return;
+        if (mc.level.getBlockState(plan.piston).is(Blocks.PISTON)) { pistonPlaced = true; return; }
+        float[] rot = (!rotate.get() || airPlace.get()) ? new float[]{Mth.wrapDegrees(plan.facing.toYRot() - 180f), 0f} : null;
+        if (placeItem(Items.PISTON, plan.pistonHit, rot)) {
+            box(plan.piston);
+            pistonPlaced = true;
+        }
+    }
+
+    private void placePower() {
+        if (!pistonPlaced || powerPlaced) return;
+        BlockState s = mc.level.getBlockState(plan.power);
+        if (power.get() == Power.Lever) {
+            if (s.is(Blocks.LEVER)) {
+                if (!s.getValue(LeverBlock.POWERED) && !toggleLever(true)) return;
+                powerPlaced = true;
+                cycleTime = System.currentTimeMillis();
+            } else placeItem(Items.LEVER, plan.powerHit, null);
+        } else if (s.is(Blocks.REDSTONE_BLOCK)) {
+            powerPlaced = true;
+            cycleTime = System.currentTimeMillis();
+        } else if (placeItem(Items.REDSTONE_BLOCK, plan.powerHit, null)) {
+            box(plan.power);
+            powerPlaced = true;
+            cycleTime = System.currentTimeMillis();
+        }
+    }
+
+    /** Returns true if the lever is (or already was) in the wanted state / doesn't exist, false if it still needs doing. */
+    private boolean toggleLever(boolean wantPowered) {
+        if (plan == null) return true;
+        BlockState s = mc.level.getBlockState(plan.power);
+        if (!s.is(Blocks.LEVER) || s.getValue(LeverBlock.POWERED) == wantPowered) return true;
+        BlockHitResult hit = new BlockHitResult(ctr(plan.power), Direction.UP, plan.power, false);
+        if (rotate.get() && !rotateFor(RotationManager.getRotationsToPosition(hit.getLocation()))) return false;
+        mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
+        mc.player.swing(InteractionHand.MAIN_HAND);
+        return true;
+    }
+
+    private void placeCrystal(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && (!powerPlaced || crystalPlaced) || force && now - forcedTime < 500) return;
+        if (hasEntity(new AABB(plan.crystal), this::isOld)) return;
+        if (placeItem(Items.END_CRYSTAL, plan.crystalHit, null)) {
+            crystalPlaced = true;
+            pendingCrystals.put(plan.crystal.immutable(), now + 300);
+            if (force) forcedTime = now;
+        }
+    }
+
+    private void attack(boolean force) {
+        if (!force && !powerPlaced) return;
+        EndCrystal sel = null;
+        double best = attackRange.get();
+        AABB cb = crystalBounds(plan.crystal);
+        for (Entity en : mc.level.entitiesForRendering()) {
+            if (!(en instanceof EndCrystal c)) continue;
+            if (!force && c.getX() == plan.crystal.getX() + 0.5 && c.getZ() == plan.crystal.getZ() + 0.5) continue;
+            if (!c.getBoundingBox().intersects(cb) && (!force || !c.getBoundingBox().intersects(new AABB(plan.piston)))) continue;
+            double d = mc.player.getEyePosition().distanceTo(c.position());
+            if (d <= best) { sel = c; best = d; }
+        }
+        if (sel == null) return;
+        if (rotate.get() && !rotateFor(RotationManager.getRotationsToPosition(sel.getBoundingBox().getCenter()))) return;
+        mc.gameMode.attack(mc.player, sel);
+        mc.player.swing(InteractionHand.MAIN_HAND);
+    }
+
+    private boolean placeItem(Item item, BlockHitResult hit, float[] forced) {
+        if (hit == null) return false;
+        FindItemResult res = InvUtils.findInHotbar(item);
+        if (!res.found()) return false;
+
+        float[] angles = forced != null ? forced : rotate.get() ? RotationManager.getRotationsToPosition(hit.getLocation()) : null;
+        if (angles != null && !rotateFor(angles)) return false;
+
+        if (res.isOffhand()) {
+            mc.gameMode.useItemOn(mc.player, InteractionHand.OFF_HAND, hit);
+            mc.player.swing(InteractionHand.OFF_HAND);
+        } else {
+            InvUtils.swap(res.slot(), true);
+            mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
             mc.player.swing(InteractionHand.MAIN_HAND);
-        };
-
-        if (rotate.get()) Rotations.rotate(Rotations.getYaw(crystal), Rotations.getPitch(crystal), 50, action);
-        else action.run();
-    }
-
-    private void reset() {
-        BlockState s = state(powerPos);
-
-        if (s.is(Blocks.REDSTONE_BLOCK)) {
-            startBreak(powerPos);
-            return;
+            InvUtils.swapBack();
         }
-
-        if (s.is(Blocks.LEVER) && s.getValue(BlockStateProperties.POWERED)) {
-            if (ticks - toggleTick >= 6) toggle(powerPos);
-            return;
-        }
-
-        stage = Stage.Place;
-        pistonSent = crystalSent = -100;
-        stuck = waitTicks = 0;
-        cooldown = delay.get();
-
-        if (autoDisable.get()) toggle();
-    }
-
-    private boolean placeObsidian() {
-        int slot = hotbarSlot(Items.OBSIDIAN);
-        BlockHitResult hit = findHit(basePos, sup -> true, true);
-        if (slot == -1 || hit == null) return false;
-
-        then(basePos, () -> use(slot, hit));
         return true;
     }
 
-    private boolean placePiston() {
-        Item item = has(Items.PISTON) ? Items.PISTON : has(Items.STICKY_PISTON) ? Items.STICKY_PISTON : null;
-        if (item == null) return false;
+    // ------------------------------------------------------------------
+    // Planning
+    // ------------------------------------------------------------------
 
-        int slot = hotbarSlot(item);
-        BlockHitResult hit = findHit(pistonPos, sup -> true, true);
-        if (slot == -1 || hit == null) return false;
-
-        Rotations.rotate(outward.toYRot(), 0, 50, () -> use(slot, hit));
-        return true;
-    }
-
-    private boolean placeCrystal() {
-        int slot = hotbarSlot(Items.END_CRYSTAL);
-        if (slot == -1) return false;
-
-        BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(basePos).add(0, 0.5, 0), Direction.UP, basePos, false);
-        then(basePos, () -> use(slot, hit));
-        return true;
-    }
-
-    private boolean placePower() {
-        Item item = planLever ? Items.LEVER : Items.REDSTONE_BLOCK;
-        if (!has(item)) return false;
-
-        int slot = hotbarSlot(item);
-        BlockHitResult hit = planLever
-            ? findHit(powerPos, sup -> !sup.equals(pistonPos), false)
-            : findHit(powerPos, sup -> true, true);
-        if (slot == -1 || hit == null) return false;
-
-        then(powerPos, () -> {
-            use(slot, hit);
-            if (planLever) toggle(powerPos);
-        });
-        return true;
-    }
-
-    private Item powerItem() {
-        Item main = power.get() == Power.Lever ? Items.LEVER : Items.REDSTONE_BLOCK;
-        Item alt = main == Items.LEVER ? Items.REDSTONE_BLOCK : Items.LEVER;
-
-        if (has(main)) return main;
-        return fallback.get() && has(alt) ? alt : null;
-    }
-
-    private void toggle(BlockPos pos) {
-        BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false);
-        mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, hit, 0));
-        mc.player.connection.send(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
-        toggleTick = ticks;
-    }
-
-    private void use(int slot, BlockHitResult hit) {
-        int prev = mc.player.getInventory().getSelectedSlot();
-        mc.player.connection.send(new ServerboundSetCarriedItemPacket(slot));
-        mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, hit, 0));
-        mc.player.connection.send(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
-        mc.player.connection.send(new ServerboundSetCarriedItemPacket(prev));
-    }
-
-    private void then(BlockPos at, Runnable action) {
-        if (rotate.get()) Rotations.rotate(Rotations.getYaw(at), Rotations.getPitch(at), 50, action);
-        else action.run();
-    }
-
-    private void startBreak(BlockPos pos) {
-        if (pos.equals(breakPos)) return;
-        breakPos = pos;
-        breakProgress = 0;
-        breakTicks = 0;
-        breakStarted = false;
-    }
-
-    private boolean tickBreak() {
-        if (breakPos == null) return false;
-
-        BlockState s = state(breakPos);
-        if (s.isAir() || s.canBeReplaced() || ++breakTicks > 40) {
-            breakPos = null;
-            return false;
+    private boolean isBlocked() {
+        BlockState ps = mc.level.getBlockState(plan.piston);
+        boolean blocked = false;
+        forceCrystal = false;
+        if (!(ps.getBlock() instanceof PistonBaseBlock)) {
+            blocked = hasEntity(new AABB(plan.piston), en -> !en.isSpectator() && !(en instanceof ItemEntity));
+        } else if (ps.getValue(DirectionalBlock.FACING) != plan.facing
+            || ps.getValue(PistonBaseBlock.EXTENDED) && System.currentTimeMillis() - cycleTime >= 300 && powerPlaced) {
+            forceCrystal = true;
         }
-
-        FindItemResult tool = InvUtils.findFastestTool(s);
-        int prev = mc.player.getInventory().getSelectedSlot();
-        int slot = tool.found() && tool.isHotbar() ? tool.slot() : prev;
-
-        if (!breakStarted) {
-            mc.player.connection.send(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, breakPos, Direction.UP));
-            mc.player.connection.send(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
-            breakStarted = true;
-        }
-
-        breakProgress += BlockUtils.getBreakDelta(slot, s);
-
-        if (breakProgress >= 0.7) {
-            if (slot != prev) mc.player.connection.send(new ServerboundSetCarriedItemPacket(slot));
-            mc.player.connection.send(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, breakPos, Direction.UP));
-            if (slot != prev) mc.player.connection.send(new ServerboundSetCarriedItemPacket(prev));
-        }
-
-        return true;
+        if (hasEntity(new AABB(plan.crystal), this::isOld) || crystalPlaced && powerPlaced) blocked = true;
+        return blocked || forceCrystal;
     }
 
-    private BlockHitResult findHit(BlockPos pos, Predicate<BlockPos> allowed, boolean air) {
-        Vec3 eye = mc.player.getEyePosition();
+    private boolean isOld(Entity en) { return !en.isSpectator() && en.tickCount >= 10; }
+    private boolean isPlayer(Entity en) { return !en.isSpectator() && en instanceof Player; }
+    private boolean blocksCrystal(Entity en) { return !en.isSpectator() && (en instanceof ItemEntity && en.tickCount > 3 || en instanceof LivingEntity); }
+    private AABB crystalBounds(BlockPos p) { return new AABB(p).expandTowards(0, 1, 0); }
+    private void box(BlockPos p) { boxes.put(p.immutable(), System.currentTimeMillis() + 700); }
 
-        for (Direction d : Direction.values()) {
-            BlockPos support = pos.relative(d);
-            BlockState s = state(support);
-            if (s.isAir() || s.canBeReplaced() || !allowed.test(support)) continue;
+    private boolean hasEntity(AABB bounds, Predicate<Entity> pred) {
+        for (Entity en : mc.level.entitiesForRendering()) if (pred.test(en) && en.getBoundingBox().intersects(bounds)) return true;
+        return false;
+    }
 
-            Vec3 point = Vec3.atCenterOf(support).relative(d.getOpposite(), 0.5);
-            if (eye.distanceTo(point) > placeRange.get()) continue;
+    private boolean replaceable(BlockPos p) { return mc.level.getBlockState(p).canBeReplaced(); }
+    private boolean occupied(BlockPos p) { BlockState s = mc.level.getBlockState(p); return !s.isAir() && !s.canBeReplaced(); }
 
-            return new BlockHitResult(point, d.getOpposite(), support, false);
+    private Plan findPlan(Player t) {
+        for (int h = 0; h < 3; h++) {
+            Plan p = findPlan(t, h);
+            if (p != null) return p;
         }
-
-        if (air && airPlace.get() && eye.distanceTo(Vec3.atCenterOf(pos)) <= placeRange.get()) {
-            return new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false);
-        }
-
         return null;
     }
 
-    private int hotbarSlot(Item item) {
-        FindItemResult hotbar = InvUtils.findInHotbar(item);
-        if (hotbar.found()) return hotbar.slot();
-
-        FindItemResult inv = InvUtils.find(item);
-        if (!inv.found()) return -1;
-
-        int dest = swapSlot.get() - 1;
-        InvUtils.move().from(inv.slot()).toHotbar(dest);
-        return dest;
-    }
-
-    private boolean has(Item item) {
-        return InvUtils.find(item).found();
-    }
-
-    private EndCrystal pushedCrystal() {
-        EndCrystal best = null;
-        double bestDist = 9;
-
-        for (EndCrystal c : mc.level.getEntitiesOfClass(EndCrystal.class, target.getBoundingBox().inflate(3))) {
-            if (c.blockPosition().equals(crystalPos)) continue;
-            double d = c.distanceToSqr(target);
-            if (d < bestDist) {
-                bestDist = d;
-                best = c;
+    private Plan findPlan(Player t, int height) {
+        Plan sel = null;
+        double score = Double.MAX_VALUE;
+        for (Cand c : candidates(t)) {
+            BlockPos pos = c.pos.offset(0, height, 0);
+            double cs = -mc.player.getEyePosition().distanceTo(ctr(pos));
+            if (cs < score) {
+                for (int y = 0; y < height; y++)
+                    if (!replaceable(pos.relative(c.outward.getOpposite()).above(y + 1))) return null;
+                Plan p = buildPlan(pos, c.outward);
+                if (p != null) { sel = p; score = cs; }
             }
         }
-
-        return best;
+        return sel;
     }
 
-    private EndCrystal crystalAt(BlockPos pos) {
-        return mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(pos)).stream().findFirst().orElse(null);
+    private Plan buildPlan(BlockPos cp, Direction outward) {
+        BlockState base = mc.level.getBlockState(cp.below());
+        if (!(base.is(Blocks.OBSIDIAN) || base.is(Blocks.BEDROCK)) || !replaceable(cp) || hasEntity(crystalBounds(cp), this::blocksCrystal)) return null;
+        Vec3 eyes = mc.player.getEyePosition();
+        Vec3 ch = ctr(cp.below()).add(0, 0.5, 0);
+        if (eyes.distanceTo(ch) > placeRange.get()) return null;
+        if (ctr(cp).relative(outward.getOpposite(), 0.02).distanceTo(eyes) > attackRange.get()) return null;
+        Direction inward = outward.getOpposite();
+        BlockPos bestPos = null;
+        BlockHitResult bestHit = null;
+        Pw bestPower = null;
+        double dist = Double.MAX_VALUE;
+        for (BlockPos pos : pistonPositions(cp, outward)) {
+            double d = eyes.distanceTo(ctr(pos));
+            if (d >= dist) continue;
+            if (pos.relative(inward).equals(cp) && occupied(pos.relative(inward, 2))) continue;
+            BlockHitResult hit = findHit(pos, rotate.get() ? outward : null, true, (s, dir) -> {
+                BlockState st = mc.level.getBlockState(s);
+                Block b = st.getBlock();
+                return !st.isAir() && !(b instanceof PistonBaseBlock) && !(b instanceof PistonHeadBlock)
+                    && !(b instanceof MovingPistonBlock) && !(b instanceof FireBlock);
+            });
+            if (hit == null) continue;
+            Pw pw = power.get() == Power.Lever ? findLever(pos, inward, cp) : findRedstone(pos, inward, cp);
+            if (pw != null) { bestPos = pos; bestHit = hit; bestPower = pw; dist = d; }
+        }
+        if (bestPos == null) return null;
+        return new Plan(cp, new BlockHitResult(ch, Direction.UP, cp.below(), false), bestPos, inward, bestHit, bestPower.pos, bestPower.hit);
     }
 
-    private boolean safe(Vec3 blast) {
-        double dist = mc.player.position().distanceTo(blast);
-        if (dist >= 12) return true;
-
-        double impact = 1 - dist / 12;
-        double dmg = (impact * impact + impact) / 2 * 84 + 1;
-
-        double armor = mc.player.getArmorValue();
-        double toughness = mc.player.getAttributeValue(Attributes.ARMOR_TOUGHNESS);
-        dmg *= 1 - Math.min(20, Math.max(armor / 5, armor - dmg / (2 + toughness / 4))) / 25;
-
-        return mc.player.getHealth() + mc.player.getAbsorptionAmount() - dmg >= minHealth.get();
+    private List<BlockPos> pistonPositions(BlockPos cp, Direction outward) {
+        List<BlockPos> out = new ArrayList<>();
+        int dx = outward.getStepX(), dz = outward.getStepZ();
+        int minX = dx == 0 ? -1 : Math.min(0, dx), maxX = dx == 0 ? 1 : Math.max(0, dx);
+        int minZ = dz == 0 ? -1 : Math.min(0, dz), maxZ = dz == 0 ? 1 : Math.max(0, dz);
+        for (int x = minX; x <= maxX; x++)
+            for (int z = minZ; z <= maxZ; z++)
+                for (int y = 0; y <= 1; y++) {
+                    if (x == 0 && y == 0 && z == 0) continue;
+                    BlockPos pos = cp.offset(x, y, z);
+                    if (!angleValid(pos) || !allowsHead(pos.relative(outward.getOpposite())) || hasEntity(new AABB(pos), this::isPlayer)) continue;
+                    BlockState s = mc.level.getBlockState(pos);
+                    Block b = s.getBlock();
+                    if (b instanceof PistonBaseBlock || b instanceof MovingPistonBlock || b instanceof FireBlock || s.canBeReplaced()) out.add(pos);
+                }
+        return out;
     }
 
-    private boolean isPiston(BlockState s, Direction facing) {
-        return (s.is(Blocks.PISTON) || s.is(Blocks.STICKY_PISTON)) && s.getValue(DirectionalBlock.FACING) == facing;
+    private Set<Cand> candidates(LivingEntity t) {
+        int height = (int) t.getEyeHeight(t.getPose());
+        Set<Cand> out = new HashSet<>();
+        AABB bb = t.getBoundingBox();
+        int y = Mth.floor(bb.minY);
+        for (int x = Mth.floor(bb.minX); x <= Mth.floor(bb.maxX); x++)
+            for (int z = Mth.floor(bb.minZ); z <= Mth.floor(bb.maxZ); z++) {
+                BlockPos occ = new BlockPos(x, y, z);
+                if (!replaceable(occ)) continue;
+                for (Direction o : Direction.Plane.HORIZONTAL) {
+                    BlockPos pos = occ.relative(o);
+                    if (!bb.intersects(new AABB(pos))) out.add(new Cand(pos.offset(0, height, 0), o));
+                }
+            }
+        return out;
     }
 
-    private boolean isBase(BlockState s) {
-        return s.is(Blocks.OBSIDIAN) || s.is(Blocks.BEDROCK);
+    private Pw findLever(BlockPos piston, Direction facing, BlockPos cp) {
+        Pw sel = null;
+        double dist = Double.MAX_VALUE;
+        for (Direction dir : Direction.values()) {
+            if (dir == facing) continue;
+            BlockPos pos = piston.relative(dir);
+            if (pos.equals(cp)) continue;
+            double d = mc.player.getEyePosition().distanceTo(ctr(pos));
+            if (d >= dist) continue;
+            BlockState s = mc.level.getBlockState(pos);
+            if (!s.canBeReplaced() && !s.is(Blocks.LEVER)) continue;
+            BlockHitResult hit = findHit(pos, null, false, (sup, side) -> !sup.equals(piston) && occupied(sup)
+                && mc.level.getBlockState(sup).isFaceSturdy(mc.level, sup, side.getOpposite()));
+            if (hit != null) { sel = new Pw(pos, hit); dist = d; }
+        }
+        return sel;
     }
 
-    private BlockState state(BlockPos pos) {
-        return mc.level.getBlockState(pos);
+    private Pw findRedstone(BlockPos piston, Direction facing, BlockPos cp) {
+        Pw sel = null;
+        double dist = Double.MAX_VALUE;
+        for (Direction dir : Direction.values()) {
+            if (dir == facing) continue;
+            BlockPos pos = piston.relative(dir);
+            if (pos.equals(cp) || pos.getY() < cp.getY()) continue;
+            double d = mc.player.getEyePosition().distanceTo(ctr(pos));
+            if (d >= dist) continue;
+            BlockState s = mc.level.getBlockState(pos);
+            if (!s.canBeReplaced() && !s.is(Blocks.REDSTONE_BLOCK) || hasEntity(new AABB(pos), this::isPlayer)) continue;
+            BlockHitResult hit = findHit(pos, null, true, (a, b) -> true);
+            if (hit != null) { sel = new Pw(pos, hit); dist = d; }
+        }
+        return sel;
     }
 
-    private void warn(String missing) {
-        if (chatInfo.get() && ticks % 40 == 0) warning("Missing or unplaceable: " + missing + ".");
+    private BlockHitResult findHit(BlockPos pos, Direction facing, boolean allowAir, BiPredicate<BlockPos, Direction> pred) {
+        if (airPlace.get() && allowAir) return new BlockHitResult(ctr(pos), Direction.UP, pos, false);
+        for (Direction dir : Direction.values()) {
+            BlockPos sup = pos.relative(dir);
+            if (sup.getY() >= mc.level.getMaxY() || !occupied(sup) || pred != null && !pred.test(sup, dir)) continue;
+            Vec3 pt = ctr(sup).relative(dir.getOpposite(), 0.5);
+            if (pt.distanceTo(mc.player.getEyePosition()) > placeRange.get()) continue;
+            if (facing != null) {
+                float[] angles = RotationManager.getRotationsToPosition(pt);
+                if (Math.abs(angles[1]) > 45 || Direction.fromYRot(angles[0]) != facing) continue;
+            }
+            return new BlockHitResult(pt, dir.getOpposite(), sup, false);
+        }
+        return null;
     }
 
-    @EventHandler
-    private void onRender(Render3DEvent event) {
-        if (!render.get() || target == null || crystalPos == null) return;
-
-        event.renderer.box(crystalPos, sideColor.get(), lineColor.get(), shapeMode.get(), 0);
-        event.renderer.box(pistonPos, sideColor.get(), lineColor.get(), shapeMode.get(), 0);
-        event.renderer.box(powerPos, sideColor.get(), lineColor.get(), shapeMode.get(), 0);
+    private boolean angleValid(BlockPos p) {
+        Vec3 e = mc.player.getEyePosition();
+        double dx = e.x - p.getX() - 0.5, dz = e.z - p.getZ() - 0.5;
+        return Math.sqrt(dx * dx + dz * dz) > Math.abs(e.y - p.getY() - 0.5);
     }
 
-    @Override
-    public String getInfoString() {
-        return target == null ? null : EntityUtils.getName(target);
+    private boolean allowsHead(BlockPos p) {
+        Block b = mc.level.getBlockState(p).getBlock();
+        return b instanceof AirBlock || b instanceof FireBlock || b instanceof PistonHeadBlock
+            || b instanceof MovingPistonBlock || b instanceof RedstoneTorchBlock;
     }
 }

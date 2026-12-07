@@ -1,6 +1,8 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
@@ -11,13 +13,11 @@ import meteordevelopment.meteorclient.utils.entity.SortPriority;
 import meteordevelopment.meteorclient.utils.entity.TargetUtils;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSwingPacket;
@@ -27,7 +27,16 @@ import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.AnvilBlock;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CraftingTableBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.LeverBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -36,6 +45,11 @@ import net.minecraft.world.phys.Vec3;
 import java.util.List;
 
 public class HeadBomber extends Module {
+    private record Placement(BlockPos neighbour, Direction face, Vec3 hit) {
+    }
+
+    private static final int ROTATION_PRIORITY = 120;
+
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgRender = settings.createGroup("Render");
 
@@ -93,6 +107,13 @@ public class HeadBomber extends Module {
         .build()
     );
 
+    private final Setting<Boolean> pauseOnUse = sgGeneral.add(new BoolSetting.Builder()
+        .name("pause-on-use")
+        .description("Pauses while you eat, drink or use an item.")
+        .defaultValue(true)
+        .build()
+    );
+
     private final Setting<Boolean> chatInfo = sgGeneral.add(new BoolSetting.Builder()
         .name("chat-info")
         .description("Sends status alerts in chat.")
@@ -100,7 +121,6 @@ public class HeadBomber extends Module {
         .build()
     );
 
-    // Render
     private final Setting<Boolean> render = sgRender.add(new BoolSetting.Builder()
         .name("render")
         .description("Renders the head block being bombed.")
@@ -137,6 +157,7 @@ public class HeadBomber extends Module {
     private boolean startedMining;
     private boolean crystalPlaced;
     private boolean stopSent;
+    private boolean actPending;
     private int mineStartTick;
     private int cooldown;
 
@@ -148,12 +169,14 @@ public class HeadBomber extends Module {
     public void onActivate() {
         resetCycle();
         target = null;
+        actPending = false;
     }
 
     @Override
     public void onDeactivate() {
         resetCycle();
         target = null;
+        actPending = false;
     }
 
     private void resetCycle() {
@@ -167,7 +190,9 @@ public class HeadBomber extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
+        actPending = false;
         if (mc.player == null || mc.level == null) return;
+        if (pauseOnUse.get() && mc.player.isUsingItem()) return;
 
         if (cooldown > 0) {
             cooldown--;
@@ -188,23 +213,36 @@ public class HeadBomber extends Module {
 
         if (mc.player.getEyePosition().distanceTo(Vec3.atCenterOf(headPos)) > placeRange.get()) return;
 
-        BlockState headState = mc.level.getBlockState(headPos);
-        EndCrystal existingCrystal = findCrystalAt(headPos.above());
+        actPending = true;
+    }
 
-        // Step 5: Once the head block has broken to air and a crystal is sitting there, detonate immediately and restart
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (!actPending) return;
+        actPending = false;
+
+        if (mc.player == null || mc.level == null || target == null || headPos == null) return;
+        if (pauseOnUse.get() && mc.player.isUsingItem()) return;
+
+        cycle();
+    }
+
+    private void cycle() {
+        BlockPos pos = headPos;
+        BlockState headState = mc.level.getBlockState(pos);
+        EndCrystal existingCrystal = findCrystalAt(pos.above());
+
         if (headState.isAir() && existingCrystal != null) {
-            detonateCrystal(existingCrystal);
+            if (!detonateCrystal(existingCrystal)) return;
             resetCycle();
-            headPos = currentHead;
+            headPos = pos;
             cooldown = 1;
             return;
         }
 
-        // Step 1: If no obsidian is above their head yet (and no lingering crystal), place obsidian
         if (headState.canBeReplaced()) {
             if (existingCrystal != null) {
-                detonateCrystal(existingCrystal);
-                cooldown = 1;
+                if (detonateCrystal(existingCrystal)) cooldown = 1;
                 return;
             }
 
@@ -214,7 +252,7 @@ public class HeadBomber extends Module {
                 return;
             }
 
-            if (BlockUtils.place(headPos, new FindItemResult(obbySlot, 1), rotate.get(), 0, true)) {
+            if (placeBlock(pos, new FindItemResult(obbySlot, 1))) {
                 startedMining = false;
                 crystalPlaced = false;
                 stopSent = false;
@@ -223,46 +261,101 @@ public class HeadBomber extends Module {
             return;
         }
 
-        // Cannot mine bedrock
         if (headState.is(Blocks.BEDROCK)) return;
 
-        // Step 2: Start packet-mining the block above their head
         if (!startedMining) {
-            startPacketMine(headPos);
+            startPacketMine(pos);
             return;
         }
 
         double progress = getMineProgress(headState);
 
-        // Step 3: Right before the block breaks, place an end crystal on top of it
         if (!crystalPlaced && progress >= crystalThreshold.get() && existingCrystal == null) {
-            placeCrystalOn(headPos);
-            crystalPlaced = true;
+            if (placeCrystalOn(pos)) crystalPlaced = true;
             return;
         }
 
-        // Step 4: Send STOP_DESTROY_BLOCK with best pickaxe once breakThreshold is reached
         if (progress >= breakThreshold.get() && (!stopSent || mc.player.tickCount % 2 == 0)) {
-            finishPacketMine(headPos, headState);
+            finishPacketMine(pos, headState);
         }
     }
 
+    private boolean rotateTo(float[] angles) {
+        return !rotate.get() || RotationManager.get().requestRotation(angles, ROTATION_PRIORITY);
+    }
 
-    private void startPacketMine(BlockPos pos) {
-        Runnable startAction = () -> {
-            mc.player.swing(InteractionHand.MAIN_HAND);
-            mc.player.connection.send(new ServerboundPlayerActionPacket(
-                ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, Direction.UP
-            ));
-            startedMining = true;
-            mineStartTick = mc.player.tickCount;
-        };
+    private void afterAction() {
+        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
 
-        if (rotate.get()) {
-            Rotations.rotate(Rotations.getYaw(pos), Rotations.getPitch(pos), 50, startAction);
-        } else {
-            startAction.run();
+    private boolean placeBlock(BlockPos pos, FindItemResult item) {
+        Placement placement = findPlacement(pos);
+        if (placement == null) return false;
+
+        if (!rotateTo(RotationManager.getRotationsToPosition(placement.hit()))) return false;
+
+        boolean offhand = item.isOffhand();
+        InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+
+        if (!offhand) InvUtils.swap(item.slot(), true);
+
+        mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
+            placement.hit(), placement.face(), placement.neighbour(), false
+        ));
+        mc.player.swing(hand);
+
+        if (!offhand) InvUtils.swapBack();
+
+        afterAction();
+        return true;
+    }
+
+    private Placement findPlacement(BlockPos pos) {
+        Vec3 eyes = mc.player.getEyePosition();
+        Placement best = null;
+        double bestDistance = Double.MAX_VALUE;
+
+        for (Direction d : Direction.values()) {
+            BlockPos neighbour = pos.relative(d);
+            BlockState state = mc.level.getBlockState(neighbour);
+            if (state.canBeReplaced() || isClickable(state)) continue;
+
+            Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            double distance = eyes.distanceToSqr(hit);
+
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = new Placement(neighbour, d.getOpposite(), hit);
+            }
         }
+
+        return best;
+    }
+
+    private boolean isClickable(BlockState state) {
+        Block block = state.getBlock();
+        return block instanceof EntityBlock
+            || block instanceof CraftingTableBlock
+            || block instanceof AnvilBlock
+            || block instanceof DoorBlock
+            || block instanceof TrapDoorBlock
+            || block instanceof FenceGateBlock
+            || block instanceof ButtonBlock
+            || block instanceof LeverBlock;
+    }
+
+    private boolean startPacketMine(BlockPos pos) {
+        if (!rotateTo(RotationManager.getRotationsToBlock(pos))) return false;
+
+        mc.player.swing(InteractionHand.MAIN_HAND);
+        mc.player.connection.send(new ServerboundPlayerActionPacket(
+            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, Direction.UP
+        ));
+        startedMining = true;
+        mineStartTick = mc.player.tickCount;
+
+        afterAction();
+        return true;
     }
 
     private void finishPacketMine(BlockPos pos, BlockState state) {
@@ -283,45 +376,36 @@ public class HeadBomber extends Module {
         stopSent = true;
     }
 
-    private void placeCrystalOn(BlockPos supportBlock) {
+    private boolean placeCrystalOn(BlockPos supportBlock) {
         int crystalSlot = ensureInHotbar(Items.END_CRYSTAL);
         if (crystalSlot == -1) {
             if (chatInfo.get()) warning("No end crystals in inventory.");
-            return;
+            return false;
         }
 
-        Runnable placeAction = () -> {
-            int prev = mc.player.getInventory().getSelectedSlot();
-            BlockHitResult hit = new BlockHitResult(
-                Vec3.atCenterOf(supportBlock).add(0, 0.5, 0),
-                Direction.UP,
-                supportBlock,
-                false
-            );
-            mc.player.connection.send(new ServerboundSetCarriedItemPacket(crystalSlot));
-            mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, hit, 0));
-            mc.player.connection.send(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
-            mc.player.connection.send(new ServerboundSetCarriedItemPacket(prev));
-        };
+        Vec3 top = Vec3.atCenterOf(supportBlock).add(0, 0.5, 0);
+        if (!rotateTo(RotationManager.getRotationsToPosition(top))) return false;
 
-        if (rotate.get()) {
-            Rotations.rotate(Rotations.getYaw(supportBlock), Rotations.getPitch(supportBlock), 50, placeAction);
-        } else {
-            placeAction.run();
-        }
+        int prev = mc.player.getInventory().getSelectedSlot();
+        BlockHitResult hit = new BlockHitResult(top, Direction.UP, supportBlock, false);
+
+        mc.player.connection.send(new ServerboundSetCarriedItemPacket(crystalSlot));
+        mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, hit, 0));
+        mc.player.connection.send(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
+        mc.player.connection.send(new ServerboundSetCarriedItemPacket(prev));
+
+        afterAction();
+        return true;
     }
 
-    private void detonateCrystal(EndCrystal crystal) {
-        Runnable attackAction = () -> {
-            mc.gameMode.attack(mc.player, crystal);
-            mc.player.swing(InteractionHand.MAIN_HAND);
-        };
+    private boolean detonateCrystal(EndCrystal crystal) {
+        if (!rotateTo(RotationManager.getRotationsToEntity(crystal))) return false;
 
-        if (rotate.get()) {
-            Rotations.rotate(Rotations.getYaw(crystal), Rotations.getPitch(crystal), 50, attackAction);
-        } else {
-            attackAction.run();
-        }
+        mc.gameMode.attack(mc.player, crystal);
+        mc.player.swing(InteractionHand.MAIN_HAND);
+
+        afterAction();
+        return true;
     }
 
     private double getMineProgress(BlockState state) {
@@ -357,8 +441,6 @@ public class HeadBomber extends Module {
 
     @Override
     public String getInfoString() {
-        return EntityUtils.getName(target);
+        return target == null ? null : EntityUtils.getName(target);
     }
 }
-
-

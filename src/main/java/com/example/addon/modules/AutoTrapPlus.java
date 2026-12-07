@@ -1,15 +1,21 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
 import meteordevelopment.meteorclient.events.entity.EntityAddedEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
+import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.meteorclient.utils.player.Rotations;
+import meteordevelopment.meteorclient.utils.render.color.Color;
+import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.client.multiplayer.PlayerInfo;
@@ -25,19 +31,34 @@ import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.AnvilBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CraftingTableBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.LeverBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
 
 public class AutoTrapPlus extends Module {
+    private static final int ROTATION_PRIORITY = 110;
+    private static final long CONFIRM_WINDOW_MS = 1000;
+
     private final SettingGroup sg = settings.getDefaultGroup();
+    private final SettingGroup sgRender = settings.createGroup("Render");
 
     private final Setting<Double> range = sg.add(new DoubleSetting.Builder().name("range").defaultValue(5).min(1).sliderMax(6.5).build());
-    private final Setting<Integer> blocksPerTick = sg.add(new IntSetting.Builder().name("blocks-per-tick").defaultValue(2).min(1).sliderMax(8).build());
+    private final Setting<Integer> blocksPerTick = sg.add(new IntSetting.Builder().name("blocks-per-tick").description("In Motion rotation mode only one rotated action happens per tick.").defaultValue(2).min(1).sliderMax(8).build());
     private final Setting<Integer> delay = sg.add(new IntSetting.Builder().name("delay").defaultValue(0).min(0).sliderMax(10).build());
-    private final Setting<Boolean> sequential = sg.add(new BoolSetting.Builder().name("sequential").defaultValue(false).build());
+    private final Setting<Boolean> sequential = sg.add(new BoolSetting.Builder().name("sequential").description("Skips the delay right after the server confirms one of the blocks you placed.").defaultValue(false).build());
     private final Setting<Boolean> head = sg.add(new BoolSetting.Builder().name("head").defaultValue(true).build());
     private final Setting<Boolean> face = sg.add(new BoolSetting.Builder().name("face").defaultValue(true).build());
     private final Setting<Boolean> legs = sg.add(new BoolSetting.Builder().name("legs").defaultValue(false).build());
@@ -56,12 +77,31 @@ public class AutoTrapPlus extends Module {
     private final Setting<Boolean> rotate = sg.add(new BoolSetting.Builder().name("rotate").defaultValue(true).build());
     private final Setting<Boolean> autoDisable = sg.add(new BoolSetting.Builder().name("complete-disable").defaultValue(false).build());
 
+    private final Setting<Boolean> render = sgRender.add(new BoolSetting.Builder()
+        .name("render").description("Highlights the blocks you just placed.").defaultValue(true).build());
+    private final Setting<ShapeMode> shapeMode = sgRender.add(new EnumSetting.Builder<ShapeMode>()
+        .name("shape-mode").defaultValue(ShapeMode.Both).visible(render::get).build());
+    private final Setting<SettingColor> sideColor = sgRender.add(new ColorSetting.Builder()
+        .name("side-color").defaultValue(new SettingColor(255, 60, 60, 45)).visible(render::get).build());
+    private final Setting<SettingColor> lineColor = sgRender.add(new ColorSetting.Builder()
+        .name("line-color").defaultValue(new SettingColor(255, 60, 60, 220)).visible(render::get).build());
+    private final Setting<Integer> fadeTime = sgRender.add(new IntSetting.Builder()
+        .name("fade-time").description("How long placed blocks stay highlighted, in ms.")
+        .defaultValue(500).min(50).sliderMax(2000).visible(render::get).build());
+
     private final Map<UUID, Player> seen = new HashMap<>();
     private final Map<UUID, Player> ghosts = new HashMap<>();
+    private final Map<BlockPos, Long> placedAt = new HashMap<>();        // for the render
+    private final Map<BlockPos, Long> awaitingConfirm = new HashMap<>(); // for sequential
     private DimensionType lastDimension;
     private Player target;
     private int timer;
-    private boolean handled;
+    private boolean cyclePending;
+    private boolean sequentialTrigger;
+    private boolean rotationRejected;
+
+    private record Placement(BlockPos neighbour, Direction face, Vec3 hit) {
+    }
 
     public AutoTrapPlus() {
         super(AddonTemplate.CATEGORY, "auto-trap-plus", "Traps your enemies with obsidian.");
@@ -71,9 +111,13 @@ public class AutoTrapPlus extends Module {
     public void onActivate() {
         timer = 0;
         target = null;
-        handled = false;
+        cyclePending = false;
+        sequentialTrigger = false;
+        rotationRejected = false;
         seen.clear();
         ghosts.clear();
+        placedAt.clear();
+        awaitingConfirm.clear();
         lastDimension = mc.level.dimensionType();
     }
 
@@ -81,6 +125,8 @@ public class AutoTrapPlus extends Module {
     public void onDeactivate() {
         seen.clear();
         ghosts.clear();
+        placedAt.clear();
+        awaitingConfirm.clear();
     }
 
     @Override
@@ -93,22 +139,216 @@ public class AutoTrapPlus extends Module {
         if (event.entity instanceof Player) ghosts.remove(event.entity.getUUID());
     }
 
+    // ------------------------------------------------------------------
+    // Planning (every tick): find the target and decide whether to act this tick
+    // ------------------------------------------------------------------
+
     @EventHandler
     private void onTick(TickEvent.Pre event) {
+        if (mc.player == null || mc.level == null) return;
+
+        long now = System.currentTimeMillis();
+        placedAt.values().removeIf(t -> now - t > fadeTime.get());
+        awaitingConfirm.values().removeIf(t -> now - t > CONFIRM_WINDOW_MS);
+
         trackLogouts();
-        handled = false;
+        cyclePending = false;
+
+        // Consume the trigger before the target check so it can't go stale
+        boolean forced = sequentialTrigger;
+        sequentialTrigger = false;
+
         target = findTarget();
-        if (target == null || timer++ < delay.get()) return;
-        if (cycle()) timer = 0;
+        if (target == null) return;
+
+        if (!forced && timer++ < delay.get()) return;
+        cyclePending = true;
     }
 
     @EventHandler
     private void onPacket(PacketEvent.Receive event) {
-        if (!sequential.get() || !(event.packet instanceof ClientboundBlockUpdatePacket)) return;
+        if (!sequential.get() || !(event.packet instanceof ClientboundBlockUpdatePacket update)) return;
+
+        BlockPos pos = update.getPos();
+
+        // Network thread: do the bookkeeping on the main thread
         mc.execute(() -> {
-            if (isActive() && target != null && !handled) handled = cycle();
+            if (awaitingConfirm.remove(pos) != null) sequentialTrigger = true;
         });
     }
+
+    // ------------------------------------------------------------------
+    // Acting: placements and attacks happen here so the manager can order them
+    // ------------------------------------------------------------------
+
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (!cyclePending) return;
+        cyclePending = false;
+
+        if (target == null || mc.player == null || mc.level == null) return;
+
+        if (cycle()) timer = 0;
+    }
+
+    private boolean cycle() {
+        rotationRejected = false;
+
+        List<BlockPos> positions = getPositions();
+        if (positions.isEmpty()) {
+            if (autoDisable.get()) toggle();
+            return false;
+        }
+
+        FindItemResult item = InvUtils.findInHotbar(Items.OBSIDIAN);
+        if (!item.found() && !onlyObby.get()) item = InvUtils.findInHotbar(Items.CRYING_OBSIDIAN, Items.ENDER_CHEST);
+        if (!item.found()) return false;
+
+        int placed = 0;
+        int rotated = 0;
+
+        for (BlockPos pos : positions) {
+            if (placed >= blocksPerTick.get()) break;
+
+            if (attack.get()) {
+                for (EndCrystal crystal : mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(pos))) {
+                    if (!canRotateAgain(rotated)) return placed > 0;
+
+                    if (rotate.get()) {
+                        if (!lookAt(RotationManager.getRotationsToEntity(crystal))) return placed > 0;
+                        rotated++;
+                    }
+
+                    mc.gameMode.attack(mc.player, crystal);
+                    mc.player.swing(InteractionHand.MAIN_HAND);
+                    afterAction();
+                }
+            }
+
+            if (!canRotateAgain(rotated)) break;
+
+            if (place(pos, item)) {
+                placed++;
+                if (rotate.get()) rotated++;
+                afterAction();
+            } else if (rotationRejected) {
+                break; // the rest would be rejected too
+            }
+        }
+
+        return placed > 0;
+    }
+
+    /** In Motion mode only one rotation exists per tick, so only one rotated action may happen. */
+    private boolean canRotateAgain(int rotated) {
+        return !rotate.get() || RotationManager.isSilentRotationMode() || rotated == 0;
+    }
+
+    /** In Silent mode every request already sent its own packet; send the queued action before the next one. */
+    private void afterAction() {
+        if (rotate.get() && RotationManager.isSilentRotationMode()) {
+            RotationManager.get().flushActions();
+        }
+    }
+
+    /** Returns false if the manager rejected the rotation, in which case the caller must skip its action. */
+    private boolean lookAt(float[] angles) {
+        return RotationManager.get().requestRotation(angles, ROTATION_PRIORITY);
+    }
+
+    private boolean place(BlockPos pos, FindItemResult item) {
+        Placement placement = findPlacement(pos);
+        if (placement == null) return false;
+
+        if (rotate.get() && !lookAt(RotationManager.getRotationsToPosition(placement.hit()))) {
+            rotationRejected = true;
+            return false;
+        }
+
+        boolean offhand = item.isOffhand();
+        InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+
+        if (!offhand) InvUtils.swap(item.slot(), true);
+
+        mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
+            placement.hit(), placement.face(), placement.neighbour(), false
+        ));
+        mc.player.swing(hand);
+
+        if (!offhand) InvUtils.swapBack();
+
+        long now = System.currentTimeMillis();
+        placedAt.put(pos, now);
+        awaitingConfirm.put(pos, now);
+        return true;
+    }
+
+    private Placement findPlacement(BlockPos pos) {
+        Vec3 eyes = mc.player.getEyePosition();
+        Placement best = null;
+        double bestDistance = Double.MAX_VALUE;
+
+        for (Direction d : Direction.values()) {
+            BlockPos neighbour = pos.relative(d);
+            BlockState state = mc.level.getBlockState(neighbour);
+            if (state.canBeReplaced() || isClickable(state)) continue;
+
+            // The face of pos that touches the neighbour is also the neighbour's opposite face
+            Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            double distance = eyes.distanceToSqr(hit);
+
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = new Placement(neighbour, d.getOpposite(), hit);
+            }
+        }
+
+        if (best == null && airPlace.get()) {
+            best = new Placement(pos, Direction.UP, Vec3.atCenterOf(pos));
+        }
+
+        return best;
+    }
+
+    private boolean isClickable(BlockState state) {
+        Block block = state.getBlock();
+        return block instanceof EntityBlock
+            || block instanceof CraftingTableBlock
+            || block instanceof AnvilBlock
+            || block instanceof DoorBlock
+            || block instanceof TrapDoorBlock
+            || block instanceof FenceGateBlock
+            || block instanceof ButtonBlock
+            || block instanceof LeverBlock;
+    }
+
+    // ------------------------------------------------------------------
+    // Render
+    // ------------------------------------------------------------------
+
+    @EventHandler
+    private void onRender(Render3DEvent event) {
+        if (!render.get() || placedAt.isEmpty()) return;
+
+        long now = System.currentTimeMillis();
+        int fade = Math.max(1, fadeTime.get());
+
+        for (Map.Entry<BlockPos, Long> entry : placedAt.entrySet()) {
+            double remaining = 1.0 - (now - entry.getValue()) / (double) fade;
+            if (remaining <= 0) continue;
+
+            Color side = new Color(sideColor.get());
+            Color line = new Color(lineColor.get());
+            side.a = (int) (side.a * remaining);
+            line.a = (int) (line.a * remaining);
+
+            event.renderer.box(entry.getKey(), side, line, shapeMode.get(), 0);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Targeting and position planning (unchanged)
+    // ------------------------------------------------------------------
 
     private void trackLogouts() {
         DimensionType dimension = mc.level.dimensionType();
@@ -135,31 +375,6 @@ public class AutoTrapPlus extends Module {
         for (Player p : mc.level.players()) {
             if (p != mc.player) seen.put(p.getUUID(), p);
         }
-    }
-
-    private boolean cycle() {
-        List<BlockPos> positions = getPositions();
-        if (positions.isEmpty()) {
-            if (autoDisable.get()) toggle();
-            return false;
-        }
-
-        FindItemResult item = InvUtils.findInHotbar(Items.OBSIDIAN);
-        if (!item.found() && !onlyObby.get()) item = InvUtils.findInHotbar(Items.CRYING_OBSIDIAN, Items.ENDER_CHEST);
-        if (!item.found()) return false;
-
-        int placed = 0;
-        for (BlockPos pos : positions) {
-            if (placed >= blocksPerTick.get()) break;
-            if (attack.get()) {
-                for (EndCrystal crystal : mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(pos))) {
-                    mc.gameMode.attack(mc.player, crystal);
-                    mc.player.swing(InteractionHand.MAIN_HAND);
-                }
-            }
-            if (BlockUtils.place(pos, item, rotate.get(), 150, true, false)) placed++;
-        }
-        return placed > 0;
     }
 
     private List<BlockPos> getPositions() {

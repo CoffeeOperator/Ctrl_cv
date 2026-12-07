@@ -15,12 +15,24 @@
     "LevelRendererAccessor",
     "MinecraftMixin",
     "SubmitNodeStorageAccessor",
-    "ClientClockManagerMixin",
     "LivingEntityMixin",
     "ItemInHandRendererAccessor",
     "BlockBehaviourMixin",
     "PlayerMixin",
-    "FogRendererMixin"
+    "FogRendererMixin",
+    "EnvironmentAttributeSystemMixin",
+    "LocalPlayerMixin",
+    "LocalPlayerAccessor",
+    "ClientInputAccessor",
+    "PositionMoveRotationAccessor",
+    "ServerboundMovePlayerPacketAccessor",
+    "MultiPlayerGameModeMixin",
+    "FireworkRocketEntityMixin",
+    "SkyRendererMixin",
+    "ClientPacketListenerVelocityMixin",
+    "VelocityPacketListenerMixin",
+    "VelocityEntityMixin",
+    "VelocityPlayerMixin"
   ],
   "injectors": {
     "defaultRequire": 1

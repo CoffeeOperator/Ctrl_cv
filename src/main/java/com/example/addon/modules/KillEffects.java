@@ -9,16 +9,17 @@ import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.friends.Friends;
-import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleType;
 import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerCombatKillPacket;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LightningBolt;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.Vec3;
 
@@ -45,6 +46,13 @@ public class KillEffects extends Module {
     private final Setting<Integer> particleCount = sg.add(new IntSetting.Builder()
         .name("particle-count").description("Particles per kill.").defaultValue(30).range(0, 200).sliderRange(0, 100).build());
 
+    private final Setting<Boolean> crystals = sg.add(new BoolSetting.Builder()
+        .name("crystals").description("Credits kills from end crystals you detonate.").defaultValue(true).build());
+
+    private final Setting<Double> crystalRange = sg.add(new DoubleSetting.Builder()
+        .name("crystal-range").description("Players this close to a crystal you hit are tracked.").defaultValue(12).range(1, 12).sliderRange(1, 12)
+        .visible(crystals::get).build());
+
     private final Setting<Boolean> ignoreNakeds = sg.add(new BoolSetting.Builder()
         .name("ignore-nakeds").description("Ignores players wearing no armor.").defaultValue(true).build());
 
@@ -64,16 +72,38 @@ public class KillEffects extends Module {
         selfDied = false;
     }
 
-    @EventHandler
-    private void onAttack(AttackEntityEvent event) {
-        if (mc.player == null || !(event.entity instanceof Player p) || p == mc.player || Friends.get().isFriend(p)) return;
+    private void track(Player p) {
+        if (p == mc.player || Friends.get().isFriend(p)) return;
         if (ignoreNakeds.get() && isNaked(p)) return;
         targets.put(p.getUUID(), mc.player.tickCount);
     }
 
     @EventHandler
+    private void onAttack(AttackEntityEvent event) {
+        if (mc.player == null || mc.level == null) return;
+
+        if (event.entity instanceof Player p) {
+            track(p);
+        } else if (crystals.get() && event.entity instanceof EndCrystal c) {
+            double r = crystalRange.get() * crystalRange.get();
+            for (Player p : mc.level.players()) {
+                if (p.distanceToSqr(c) <= r) track(p);
+            }
+        }
+    }
+
+    @EventHandler
     private void onPacket(PacketEvent.Receive event) {
-        if (event.packet instanceof ClientboundPlayerCombatKillPacket) selfDied = true;
+        if (event.packet instanceof ClientboundPlayerCombatKillPacket) {
+            selfDied = true;
+        } else if (event.packet instanceof ClientboundEntityEventPacket packet && packet.getEventId() == 3) {
+            mc.execute(() -> {
+                if (mc.level == null) return;
+                if (packet.getEntity(mc.level) instanceof Player p && p != mc.player && targets.remove(p.getUUID()) != null) {
+                    trigger(p.position());
+                }
+            });
+        }
     }
 
     @EventHandler
@@ -104,7 +134,6 @@ public class KillEffects extends Module {
 
     @SuppressWarnings("unchecked")
     private void trigger(Vec3 pos) {
-        // first line inside trigger(Vec3 pos)
         info("Kill effect fired at %.1f %.1f %.1f", pos.x, pos.y, pos.z);
         if (lightning.get()) {
             EntityType<? extends LightningBolt> type = (EntityType<? extends LightningBolt>)

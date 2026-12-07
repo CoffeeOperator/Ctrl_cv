@@ -15,6 +15,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Vec3i;
 import net.minecraft.network.protocol.game.ServerboundSwingPacket;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
@@ -45,6 +46,12 @@ public class AntiTrap extends Module {
     private final Setting<Mode> mode = sg.add(new EnumSetting.Builder<Mode>()
         .name("mode").description("Crystal blocks with a crystal, FacePlace/Fill/Bomb use obsidian.")
         .defaultValue(Mode.Crystal).build());
+    private final Setting<Boolean> expand = sg.add(new BoolSetting.Builder()
+        .name("expand").description("Cover your whole hitbox when you are not centered on a block.")
+        .defaultValue(true).build());
+    private final Setting<Boolean> opening = sg.add(new BoolSetting.Builder()
+        .name("crystal-opening").description("FacePlace/Fill: leave a gap on the side facing the nearest enemy.")
+        .defaultValue(false).build());
     private final Setting<Boolean> silentSwap = sg.add(new BoolSetting.Builder()
         .name("silent-swap").description("Swap back to your previous slot after placing.").defaultValue(true).build());
     private final Setting<Integer> blocks = sg.add(new IntSetting.Builder()
@@ -69,6 +76,7 @@ public class AntiTrap extends Module {
     private final Map<BlockPos, Long> placed = new HashMap<>();
     private BlockPos startPos;
     private long lastToggle;
+    private int minX, maxX, minZ, maxZ, baseY;
 
     public AntiTrap() {
         super(AddonTemplate.CATEGORY, "anti-trap", "Blocks possible AutoTrap positions around you.");
@@ -93,8 +101,36 @@ public class AntiTrap extends Module {
             toggle();
             return;
         }
+        updateFootprint();
         if (mode.get() == Mode.Crystal) doCrystal();
         else doBlocks();
+    }
+
+    private void updateFootprint() {
+        BlockPos p = mc.player.blockPosition();
+        baseY = p.getY();
+        if (expand.get()) {
+            AABB bb = mc.player.getBoundingBox();
+            minX = Mth.floor(bb.minX);
+            maxX = Math.max(minX, Mth.floor(bb.maxX - 1.0E-4));
+            minZ = Mth.floor(bb.minZ);
+            maxZ = Math.max(minZ, Mth.floor(bb.maxZ - 1.0E-4));
+        } else {
+            minX = maxX = p.getX();
+            minZ = maxZ = p.getZ();
+        }
+    }
+
+    private List<BlockPos> positionsFor(Vec3i o) {
+        int x0 = o.getX() > 0 ? maxX + o.getX() : o.getX() < 0 ? minX + o.getX() : minX;
+        int x1 = o.getX() == 0 ? maxX : x0;
+        int z0 = o.getZ() > 0 ? maxZ + o.getZ() : o.getZ() < 0 ? minZ + o.getZ() : minZ;
+        int z1 = o.getZ() == 0 ? maxZ : z0;
+        List<BlockPos> list = new ArrayList<>();
+        for (int x = x0; x <= x1; x++) {
+            for (int z = z0; z <= z1; z++) list.add(new BlockPos(x, baseY + o.getY(), z));
+        }
+        return list;
     }
 
     private void doBlocks() {
@@ -110,37 +146,51 @@ public class AntiTrap extends Module {
 
         if (!silentSwap.get() && !obby.isOffhand()) InvUtils.swap(obby.slot(), false);
 
-        BlockPos player = mc.player.blockPosition();
+        final Player foe = opening.get() ? TargetUtils.getPlayerTarget(12, SortPriority.LowestDistance) : null;
+        Direction gap = null;
+        if (foe != null) {
+            double dx = foe.getX() - mc.player.getX(), dz = foe.getZ() - mc.player.getZ();
+            gap = Math.abs(dx) > Math.abs(dz) ? (dx > 0 ? Direction.EAST : Direction.WEST) : (dz > 0 ? Direction.SOUTH : Direction.NORTH);
+        }
+
         int count = 0;
         for (Vec3i o : mode.get().offsets) {
             if (count >= blocks.get()) break;
-            if (mode.get() == Mode.Fill
-                && mc.level.getBlockState(player.offset(o.getX() / 2, 0, o.getZ() / 2)).is(Blocks.BEDROCK)) continue;
+            List<BlockPos> list = positionsFor(o);
 
-            BlockPos pos = player.offset(o);
-            if (mode.get() == Mode.Fill && !highFill.get() && pos.getY() > player.getY()) continue;
-            if (mode.get() == Mode.FacePlace && !highFacePlace.get() && pos.getY() > player.getY() + 1) continue;
-            if (placed.containsKey(pos)) continue;
+            if (gap != null && (o.getX() == 0 || o.getZ() == 0) && o.getX() * gap.getStepX() + o.getZ() * gap.getStepZ() > 0) {
+                list.stream().min(Comparator.comparingDouble(p -> foe.distanceToSqr(Vec3.atCenterOf(p)))).ifPresent(list::remove);
+            }
 
-            if (BlockUtils.place(pos, obby, rotate.get(), 10, swing.get(), true)) {
-                placed.put(pos, now);
-                count++;
+            for (BlockPos pos : list) {
+                if (count >= blocks.get()) break;
+                if (mode.get() == Mode.Fill) {
+                    if (mc.level.getBlockState(pos.offset(-Integer.signum(o.getX()), 0, -Integer.signum(o.getZ()))).is(Blocks.BEDROCK)) continue;
+                    if (!highFill.get() && pos.getY() > baseY) continue;
+                }
+                if (mode.get() == Mode.FacePlace && !highFacePlace.get() && pos.getY() > baseY + 1) continue;
+                if (placed.containsKey(pos)) continue;
+
+                if (BlockUtils.place(pos, obby, rotate.get(), 10, swing.get(), true)) {
+                    placed.put(pos, now);
+                    count++;
+                }
             }
         }
     }
 
     private void doCrystal() {
-        BlockPos player = mc.player.blockPosition();
-        if (!mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(
-            Vec3.atLowerCornerOf(player),
-            Vec3.atLowerCornerOf(player.above().offset(1, 2, 1)))).isEmpty()) {
+        if (!mc.level.getEntitiesOfClass(EndCrystal.class,
+            new AABB(minX, baseY, minZ, maxX + 1, baseY + 3, maxZ + 1)).isEmpty()) {
             toggle();
             return;
         }
 
+        Set<BlockPos> candidates = new LinkedHashSet<>();
+        for (Vec3i o : Mode.Crystal.offsets) candidates.addAll(positionsFor(o));
+
         List<BlockPos> positions = new ArrayList<>();
-        for (Vec3i o : Mode.Crystal.offsets) {
-            BlockPos base = player.offset(o);
+        for (BlockPos base : candidates) {
             var state = mc.level.getBlockState(base);
             if ((state.is(Blocks.OBSIDIAN) || state.is(Blocks.BEDROCK))
                 && mc.level.getBlockState(base.above()).isAir()
