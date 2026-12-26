@@ -1,3 +1,4 @@
+// File: AutoCrystal.java (replaces the whole file)
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
@@ -24,7 +25,6 @@ import net.minecraft.core.Direction;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
-import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSwingPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.util.Mth;
@@ -674,7 +674,6 @@ public class AutoCrystal extends Module {
         return false;
     }
 
-    // Hand used to swing when breaking a crystal, based on the crystal-hand setting.
     private InteractionHand crystalSwingHand() {
         return switch (crystalHand.get()) {
             case Main -> InteractionHand.MAIN_HAND;
@@ -717,22 +716,25 @@ public class AutoCrystal extends Module {
         InteractionHand useHand = hand;
 
         return () -> {
+            if (swapSlot == -1 && mc.player.getItemInHand(useHand).is(item)) {
+                mc.gameMode.useItemOn(mc.player, useHand, hit);
+                mc.player.swing(useHand);
+                return;
+            }
 
             Runnable sendPlace = () -> {
                 mc.player.connection.send(new ServerboundUseItemOnPacket(useHand, hit, 0));
                 mc.player.connection.send(new ServerboundSwingPacket(useHand));
             };
 
-            if (swapSlot != -1) {
-                if (!SwapManager.get().runPacket(swapSlot, sendPlace)) return;
-            } else {
-                sendPlace.run();
-            }
+            if (swapSlot != -1) SwapManager.get().runPacket(swapSlot, sendPlace);
+            else sendPlace.run();
         };
     }
 
     private boolean placeCrystal(BlockPos base, BlockHitResult supportHit) {
-        Runnable crystal = useAction(Items.END_CRYSTAL, new BlockHitResult(Vec3.atCenterOf(base).add(0, 0.5, 0), Direction.UP, base, false), crystalHand.get());
+        BlockHitResult crystalHit = crystalHit(base);
+        Runnable crystal = useAction(Items.END_CRYSTAL, crystalHit, crystalHand.get());
         if (crystal == null) return false;
 
         boolean sequential = supportHit != null && supportDelay.get() > 0;
@@ -747,7 +749,7 @@ public class AutoCrystal extends Module {
             };
         }
 
-        Vec3 aim = supportHit != null ? supportHit.getLocation() : Vec3.atCenterOf(base).add(0, 0.5, 0);
+        Vec3 aim = supportHit != null ? supportHit.getLocation() : crystalHit.getLocation();
         if (!rotateTo(RotationManager.getRotationsToPosition(aim))) return false;
 
         action.run();
@@ -763,6 +765,20 @@ public class AutoCrystal extends Module {
             renderTick = ticks;
         }
         return true;
+    }
+
+    private BlockHitResult crystalHit(BlockPos base) {
+        Vec3 eye = mc.player.getEyePosition();
+        double dx = eye.x - (base.getX() + 0.5);
+        double dz = eye.z - (base.getZ() + 0.5);
+
+        Direction face;
+        if (eye.y > base.getY() + 1) face = Direction.UP;
+        else if (eye.y < base.getY()) face = Direction.DOWN;
+        else if (Math.abs(dx) > Math.abs(dz)) face = dx > 0 ? Direction.EAST : Direction.WEST;
+        else face = dz > 0 ? Direction.SOUTH : Direction.NORTH;
+
+        return new BlockHitResult(Vec3.atCenterOf(base).relative(face, 0.5), face, base, false);
     }
 
     private BlockHitResult supportHit(BlockPos pos, Vec3 eye) {
