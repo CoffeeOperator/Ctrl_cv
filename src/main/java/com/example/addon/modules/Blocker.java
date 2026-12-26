@@ -3,6 +3,7 @@ package com.example.addon.modules;
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
@@ -60,6 +61,10 @@ public class Blocker extends Module {
         .defaultValue(0).min(0).sliderMax(10).build());
     private final Setting<Boolean> rotate = sg.add(new BoolSetting.Builder()
         .name("rotate").defaultValue(false).build());
+    // CHANGED: new setting. Normal = swap and stay. Silent = swap in once per round, place everything, swap back once.
+    private final Setting<SwapManager.Mode> swapMode = sg.add(new EnumSetting.Builder<SwapManager.Mode>()
+        .name("swap-mode").description("Normal stays on the block after swapping. Silent swaps in once per round, places everything, then swaps back once.")
+        .defaultValue(SwapManager.Mode.Silent).build());
 
     private final Setting<Boolean> surround = sgTargets.add(new BoolSetting.Builder()
         .name("surround").description("Watch the blocks beside you.").defaultValue(true).build());
@@ -107,6 +112,7 @@ public class Blocker extends Module {
 
     @Override
     public void onActivate() {
+        SwapManager.get().end(); // CHANGED: make sure no swap is left pending from a previous run
         progress.clear();
         destroyed.clear();
         ownMining = null;
@@ -117,6 +123,7 @@ public class Blocker extends Module {
     @Override
     public void onDeactivate() {
         actPending = false;
+        SwapManager.get().end(); // CHANGED: never leave a silent swap pending
     }
 
     private boolean isOwnMining(BlockPos pos) {
@@ -193,10 +200,17 @@ public class Blocker extends Module {
         if (!item.found()) return;
 
         int placed = 0;
-        for (BlockPos pos : getPlacements()) {
-            if (placed >= perTick.get() || !canRotateAgain()) break;
-            if (!BlockUtils.canPlace(pos)) continue;
-            if (place(pos, item)) placed++;
+
+        // CHANGED: the swap happens lazily on the first real placement (place() calls begin()),
+        // and is restored exactly once here, however many blocks were placed this round.
+        try {
+            for (BlockPos pos : getPlacements()) {
+                if (placed >= perTick.get() || !canRotateAgain()) break;
+                if (!BlockUtils.canPlace(pos)) continue;
+                if (place(pos, item)) placed++;
+            }
+        } finally {
+            SwapManager.get().end();
         }
 
         if (placed > 0) timer = delay.get();
@@ -222,15 +236,15 @@ public class Blocker extends Module {
         boolean offhand = item.isOffhand();
         InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
 
-        if (!offhand) InvUtils.swap(item.slot(), true);
+        // CHANGED: swap once per round (begin only swaps the first time); onRotationRequest restores it.
+        if (!SwapManager.get().begin(item, swapMode.get())) return false;
 
         mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
             placement.hit(), placement.face(), placement.neighbour(), false
         ));
         mc.player.swing(hand);
 
-        if (!offhand) InvUtils.swapBack();
-
+        // Flush while the block is still swapped in, so the queued action goes out with the right item.
         afterAction();
         return true;
     }

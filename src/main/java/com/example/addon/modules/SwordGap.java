@@ -2,6 +2,7 @@ package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import com.example.addon.managers.HoldingManager;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
@@ -73,6 +74,7 @@ public class SwordGap extends Module {
 
         if (!useHeld) return;
         if (!mc.player.getMainHandItem().is(ItemTags.SWORDS)) return;
+        if (!HoldingManager.get().isSynced()) return;
         if (isGap(mc.player.getOffhandItem())) return;
 
         FindItemResult apple = findApple();

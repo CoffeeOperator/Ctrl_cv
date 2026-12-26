@@ -3,6 +3,7 @@ package com.example.addon.modules;
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.entity.player.StartBreakingBlockEvent;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
@@ -13,6 +14,7 @@ import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.systems.modules.render.BreakIndicators;
+import meteordevelopment.meteorclient.systems.modules.world.Timer;
 import meteordevelopment.meteorclient.utils.misc.Keybind;
 import meteordevelopment.meteorclient.utils.misc.Pool;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
@@ -30,10 +32,14 @@ import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -53,9 +59,13 @@ public class SpeedMinev1 extends Module {
 
     public enum RebreakMode {Fast, Instant}
 
+    public enum HoldMode {Off, Tick}
+
     private static final int LOCK_TICKS = 160;
     private static final int MAX_ATTEMPTS = 5;
     private static final int ROTATION_PRIORITY = 150;
+    /** Ticks a silent tool hold may live without a Stop going out before it is released. */
+    private static final int HOLD_TIMEOUT = 3;
     private static final int[][] STOPS = {{150, 0, 0}, {215, 90, 0}, {0, 155, 40}};
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
@@ -64,9 +74,9 @@ public class SpeedMinev1 extends Module {
 
     private final Setting<Double> stopThreshold = sgGeneral.add(new DoubleSetting.Builder()
         .name("stop-threshold")
-        .description("Progress at which Stop is sent. Vanilla servers accept ~0.7.")
-        .defaultValue(0.7)
-        .min(0.7)
+        .description("Progress at which Stop is sent. Servers cut off at ~0.7, so 1.0 leaves a safety margin for ping/TPS jitter (like Zio's Damage).")
+        .defaultValue(1.0)
+        .min(0.6)
         .max(1.0)
         .sliderMax(1.0)
         .build()
@@ -75,6 +85,13 @@ public class SpeedMinev1 extends Module {
     private final Setting<Boolean> tpsSync = sgGeneral.add(new BoolSetting.Builder()
         .name("tps-sync")
         .description("Scales progress by server TPS to avoid early Stop on lag.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> crystalWait = sgGeneral.add(new BoolSetting.Builder()
+        .name("crystal-wait")
+        .description("Obsidian only: if an enemy is next to the block and no end crystal is on it, wait ~1s between Stop attempts (Zio's crystal pacing).")
         .defaultValue(true)
         .build()
     );
@@ -228,6 +245,17 @@ public class SpeedMinev1 extends Module {
         .build()
     );
 
+    private final Setting<Double> rotateLimit = sgGeneral.add(new DoubleSetting.Builder()
+        .name("rotate-limit")
+        .description("Keep rotating toward the block while mining once progress passes this fraction, and always right before Stop. 0 = rotate the whole time.")
+        .defaultValue(0.9)
+        .min(0.0)
+        .max(1.0)
+        .sliderMax(1.0)
+        .visible(rotate::get)
+        .build()
+    );
+
     private final Setting<Boolean> obscure = sgGeneral.add(new BoolSetting.Builder()
         .name("obscure-breaking-progress")
         .description("Spams abort packets to hide progress.")
@@ -239,6 +267,14 @@ public class SpeedMinev1 extends Module {
         .name("swap-mode")
         .description("How the best tool is selected for Stop.")
         .defaultValue(SwapMode.Silent)
+        .build()
+    );
+
+    private final Setting<HoldMode> hold121 = sgSwap.add(new EnumSetting.Builder<HoldMode>()
+        .name("silent-hold")
+        .description("Silent swap on 1.21+: swap to the tool one tick BEFORE Stop and hold it across a server tick so its enchantments count, then swap back. Off = swap, Stop and swap back inside the same tick.")
+        .defaultValue(HoldMode.Tick)
+        .visible(() -> swapMode.get() == SwapMode.Silent)
         .build()
     );
 
@@ -418,6 +454,12 @@ public class SpeedMinev1 extends Module {
     private boolean actPending;
     private int rotated;
     private int lastStartEventTick = -1000;
+    private int lastAttemptTick = -1000;
+
+    // Silent tool hold (server-side slot differs from the client slot until released)
+    private int holdSlot = -1;
+    private int holdTick;
+    private int holdRelease;
 
     private double anim; // animation clock, seconds (advanced once per frame)
 
@@ -456,12 +498,14 @@ public class SpeedMinev1 extends Module {
     }
 
     private void clearTargets() {
+        releaseHold();
         blockPool.freeAll(blocks);
         blocks.clear();
         airUpdates.clear();
         if (normalSwapped) {
             normalSwapped = false;
-            if (swapBack.get() && mc.player != null) InvUtils.swapBack();
+            // CHANGED: through SwapManager so the HoldingManager stays in sync
+            if (swapBack.get() && mc.player != null) SwapManager.get().swapBack();
         }
     }
 
@@ -516,8 +560,19 @@ public class SpeedMinev1 extends Module {
         return true;
     }
 
-    private float scale() {
+    private float tpsScale() {
         return tpsSync.get() ? Mth.clamp(TickRate.INSTANCE.getTickRate() / 20f, 0.05f, 1f) : 1f;
+    }
+
+    /** Meteor's Timer speeds up / slows down client ticks; progress per client tick must follow. */
+    private double timerMultiplier() {
+        Timer timer = Modules.get().get(Timer.class);
+        if (timer == null || !timer.isActive()) return 1.0;
+        return Mth.clamp(timer.getMultiplier(), 0.1, 10.0);
+    }
+
+    private float scale() {
+        return (float) (tpsScale() / timerMultiplier());
     }
 
     private boolean canRotateAgain() {
@@ -594,6 +649,8 @@ public class SpeedMinev1 extends Module {
         }
         if (mc.player == null || mc.level == null) return;
 
+        if (holdSlot != -1 && mc.player.tickCount >= holdRelease) releaseHold();
+
         BlockPos air;
         while ((air = airUpdates.poll()) != null) {
             for (MyBlock b : blocks) if (b.mining && !b.broken && b.blockPos.equals(air)) b.breakPending = true;
@@ -633,6 +690,14 @@ public class SpeedMinev1 extends Module {
             }
             if (!b.mining) continue;
             b.tick(scale);
+
+            if (b.delayed) {
+                finishDelayed(b);
+                continue;
+            }
+
+            if (rotate.get() && b.progress / b.target() >= rotateLimit.get()) rotateFor(b);
+            prepareHold(b);
             trySendStop(b, false);
         }
     }
@@ -641,7 +706,8 @@ public class SpeedMinev1 extends Module {
         if (!normalSwapped) return;
         for (MyBlock b : blocks) if (b.mining && !b.broken) return;
         normalSwapped = false;
-        if (swapBack.get()) InvUtils.swapBack();
+        // CHANGED: through SwapManager so the HoldingManager stays in sync
+        if (swapBack.get()) SwapManager.get().swapBack();
     }
 
     private void trySendStop(MyBlock b, boolean blind) {
@@ -652,7 +718,103 @@ public class SpeedMinev1 extends Module {
             if (mc.player.tickCount - b.lastStopTick < gap) return;
         } else if (b.stopSent && !retryStop.get()) return;
 
-        if (sendStop(b)) b.stopSent = true;
+        if (!canBreakNearCrystal(b)) return;
+
+        rotateFor(b);
+        if (sendStop(b)) {
+            b.stopSent = true;
+            afterAction();
+        }
+    }
+
+    private void rotateFor(MyBlock b) {
+        if (!rotate.get() || !canRotateAgain()) return;
+        if (RotationManager.get().requestRotation(RotationManager.getRotationsToBlock(b.blockPos), ROTATION_PRIORITY)) rotated++;
+    }
+
+    /** Zio's crystal pacing: don't spam Stop on obsidian next to an enemy when no crystal is ready. */
+    private boolean canBreakNearCrystal(MyBlock b) {
+        if (!crystalWait.get()) return true;
+
+        BlockState st = mc.level.getBlockState(b.blockPos);
+        if (st.getBlock() != Blocks.OBSIDIAN && !st.isAir()) return true;
+
+        AABB box = new AABB(b.blockPos);
+        for (Entity e : mc.level.entitiesForRendering()) {
+            if (e instanceof EndCrystal && e.getBoundingBox().inflate(0.0, 0.25, 0.0).intersects(box)) return true;
+        }
+
+        if (!enemyNextTo(b.blockPos, box)) return true;
+
+        int wait = Math.round(20f / tpsScale());
+        return mc.player.tickCount - lastAttemptTick >= wait;
+    }
+
+    private boolean enemyNextTo(BlockPos pos, AABB box) {
+        for (Player p : mc.level.players()) {
+            if (p == mc.player) continue;
+            AABB pb = p.getBoundingBox().expandTowards(0.0, 1.0, 0.0);
+            if (pb.inflate(1.0, 0.0, 1.0).intersects(box) && pos.getY() - p.getBlockY() > 0) return true;
+        }
+        return false;
+    }
+
+    // ── Silent tool hold ──────────────────────────────────────────────────────
+
+    private boolean holding() {
+        return holdSlot != -1;
+    }
+
+    /** Swaps to the tool by packet and keeps it there until releaseHold(). */
+    private void beginHold(int toolSlot, int ticks) {
+        if (holdSlot == toolSlot) return;
+        if (holdSlot != -1) releaseHold();
+        holdSlot = toolSlot;
+        holdTick = mc.player.tickCount;
+        holdRelease = holdTick + ticks;
+        mc.getConnection().send(new ServerboundSetCarriedItemPacket(toolSlot));
+    }
+
+    private void releaseHold() {
+        if (holdSlot == -1) return;
+        holdSlot = -1;
+        if (mc.player == null || mc.getConnection() == null) return;
+        mc.getConnection().send(new ServerboundSetCarriedItemPacket(mc.player.getInventory().getSelectedSlot()));
+    }
+
+    /** Swap one tick early so the tool has been held through a server tick when Stop goes out. */
+    private void prepareHold(MyBlock b) {
+        if (swapMode.get() != SwapMode.Silent || hold121.get() != HoldMode.Tick) return;
+        if (holding() || b.delayed || b.broken || !b.mining) return;
+
+        double thr = stopThreshold.get();
+        if (b.progress >= thr || b.progress + b.lastDelta < thr) return;
+
+        b.refreshTool();
+        if (!b.toolFound || b.toolSlot == mc.player.getInventory().getSelectedSlot()) return;
+        if (notOnUse.get() && mc.player.isUsingItem()) return;
+        if (safeSwap.get() && lowHealthTotem()) return;
+
+        beginHold(b.toolSlot, HOLD_TIMEOUT);
+    }
+
+    /**
+     * Extra-break: the parked block is finished by the server itself, using whatever is in the main hand
+     * on its tick. Once it should be ready, put the best tool in the hand for a couple of ticks.
+     */
+    private void finishDelayed(MyBlock b) {
+        if (b.progress < 1.0 || swapMode.get() == SwapMode.None) return;
+
+        b.refreshTool();
+        if (!b.toolFound || b.toolSlot == mc.player.getInventory().getSelectedSlot()) return;
+        if (notOnUse.get() && mc.player.isUsingItem()) return;
+        if (safeSwap.get() && lowHealthTotem()) return;
+
+        if (swapMode.get() == SwapMode.Silent) {
+            if (!holding()) beginHold(b.toolSlot, HOLD_TIMEOUT);
+        } else if (SwapManager.get().swap(b.toolSlot, swapBack.get())) {
+            normalSwapped = true;
+        }
     }
 
     private void parkOthers(MyBlock except) {
@@ -663,7 +825,9 @@ public class SpeedMinev1 extends Module {
             mc.player.connection.send(new ServerboundPlayerActionPacket(
                 ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, o.blockPos, o.direction));
             o.delayed = true;
-            o.progress = BlockUtils.getBreakDelta(selected, o.blockState) * (mc.player.tickCount - o.startTime + 1);
+            o.refreshTool();
+            int slot = swapMode.get() == SwapMode.None || !o.toolFound ? selected : o.toolSlot;
+            o.progress = BlockUtils.getBreakDelta(slot, o.blockState) * (mc.player.tickCount - o.startTime + 1);
         }
     }
 
@@ -679,15 +843,47 @@ public class SpeedMinev1 extends Module {
 
         if (wantsSwap && !swap) return false;
 
+        // 1.21 silent swap: the tool must already have been held through a server tick, otherwise the
+        // server computes the break without it. First call only starts the hold; Stop goes out next tick.
+        if (swap && mode == SwapMode.Silent && hold121.get() == HoldMode.Tick) {
+            if (holdSlot != b.toolSlot) {
+                beginHold(b.toolSlot, HOLD_TIMEOUT);
+                return false;
+            }
+            if (mc.player.tickCount <= holdTick) return false;
+
+            markStop(b);
+            sendStopPackets(b);
+            releaseHold();
+            return true;
+        }
+
+        markStop(b);
+
+        // CHANGED: all swapping goes through SwapManager; the old HoldingManager check is gone.
+        if (swap && mode == SwapMode.Silent) {
+            // Server-only swap by packet: swap to the tool, send the Stop packets, swap back.
+            return SwapManager.get().runPacket(b.toolSlot, () -> sendStopPackets(b));
+        }
+
+        if (swap && mode == SwapMode.Normal) {
+            if (!SwapManager.get().swap(b.toolSlot, swapBack.get())) return false;
+            normalSwapped = true;
+        }
+
+        sendStopPackets(b);
+        return true;
+    }
+
+    private void markStop(MyBlock b) {
         if (beforeStop != null) beforeStop.accept(b.blockPos);
         b.lastStopTick = mc.player.tickCount;
         if (b.stopTick < 0) b.stopTick = mc.player.tickCount;
+        if (!mc.level.getBlockState(b.blockPos).isAir()) lastAttemptTick = mc.player.tickCount;
+    }
 
-        if (swap) {
-            if (mode == SwapMode.Silent) mc.player.connection.send(new ServerboundSetCarriedItemPacket(b.toolSlot));
-            else if (InvUtils.swap(b.toolSlot, swapBack.get())) normalSwapped = true;
-        }
-
+    /** The packets of a Stop (plus the Fast-rebreak re-arm). Runs while the right tool is held server-side. */
+    private void sendStopPackets(MyBlock b) {
         mc.player.connection.send(new ServerboundPlayerActionPacket(
             ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, b.blockPos, b.direction));
 
@@ -702,9 +898,6 @@ public class SpeedMinev1 extends Module {
             b.progress = 0;
             b.startTime = mc.player.tickCount;
         }
-
-        if (swap && mode == SwapMode.Silent) mc.player.connection.send(new ServerboundSetCarriedItemPacket(selected));
-        return true;
     }
 
     @Override
@@ -797,7 +990,7 @@ public class SpeedMinev1 extends Module {
 
         public void tick(float scale) {
             refreshTool();
-            int slot = delayed || swapMode.get() == SwapMode.None || !toolFound
+            int slot = swapMode.get() == SwapMode.None || !toolFound
                 ? mc.player.getInventory().getSelectedSlot() : toolSlot;
             double gain = BlockUtils.getBreakDelta(slot, blockState) * scale;
             progress += gain;
@@ -909,9 +1102,6 @@ public class SpeedMinev1 extends Module {
                 if (!RotationManager.get().requestRotation(RotationManager.getRotationsToBlock(blockPos), ROTATION_PRIORITY)) return;
                 rotated++;
             }
-            sendStart();
-            afterAction();
-
             sendStart();
             afterAction();
         }

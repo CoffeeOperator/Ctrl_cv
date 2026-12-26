@@ -2,7 +2,9 @@ package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.MovementPredictionManager;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.entity.EntityAddedEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
@@ -64,6 +66,8 @@ public class AutoTrapPlus extends Module {
     private final Setting<Boolean> legs = sg.add(new BoolSetting.Builder().name("legs").defaultValue(false).build());
     private final Setting<Boolean> below = sg.add(new BoolSetting.Builder().name("below").defaultValue(false).build());
     private final Setting<Boolean> antiStep = sg.add(new BoolSetting.Builder().name("anti-step").defaultValue(false).build());
+    private final Setting<Boolean> expand = sg.add(new BoolSetting.Builder().name("expand").description("Trap every block the target's hitbox touches, so a target that is not centered cannot slip out.").defaultValue(true).build());
+    private final Setting<Boolean> opening = sg.add(new BoolSetting.Builder().name("crystal-opening").description("Leave the feet-level block on the side facing you open so you can place crystals.").defaultValue(false).build());
     private final Setting<Boolean> onlyPhased = sg.add(new BoolSetting.Builder().name("only-phased").defaultValue(false).build());
     private final Setting<Boolean> ignoreNakeds = sg.add(new BoolSetting.Builder().name("ignore-nakeds").defaultValue(false).build());
     private final Setting<Boolean> ignoreCrawl = sg.add(new BoolSetting.Builder().name("ignore-crawl").defaultValue(false).build());
@@ -75,6 +79,8 @@ public class AutoTrapPlus extends Module {
     private final Setting<Boolean> raytrace = sg.add(new BoolSetting.Builder().name("raytrace-sort").defaultValue(false).build());
     private final Setting<Boolean> attack = sg.add(new BoolSetting.Builder().name("attack-crystals").defaultValue(false).build());
     private final Setting<Boolean> rotate = sg.add(new BoolSetting.Builder().name("rotate").defaultValue(true).build());
+    // CHANGED: new setting. Normal = swap and stay. Silent = swap in once per cycle, place everything, swap back once.
+    private final Setting<SwapManager.Mode> swapMode = sg.add(new EnumSetting.Builder<SwapManager.Mode>().name("swap-mode").description("Normal stays on the block after swapping. Silent swaps in once per cycle, places everything, then swaps back once.").defaultValue(SwapManager.Mode.Silent).build());
     private final Setting<Boolean> autoDisable = sg.add(new BoolSetting.Builder().name("complete-disable").defaultValue(false).build());
 
     private final Setting<Boolean> render = sgRender.add(new BoolSetting.Builder()
@@ -109,6 +115,7 @@ public class AutoTrapPlus extends Module {
 
     @Override
     public void onActivate() {
+        SwapManager.get().end(); // CHANGED: make sure no swap is left pending from a previous run
         timer = 0;
         target = null;
         cyclePending = false;
@@ -123,6 +130,7 @@ public class AutoTrapPlus extends Module {
 
     @Override
     public void onDeactivate() {
+        SwapManager.get().end(); // CHANGED: never leave a silent swap pending
         seen.clear();
         ghosts.clear();
         placedAt.clear();
@@ -207,33 +215,39 @@ public class AutoTrapPlus extends Module {
         int placed = 0;
         int rotated = 0;
 
-        for (BlockPos pos : positions) {
-            if (placed >= blocksPerTick.get()) break;
+        // CHANGED: the swap happens lazily on the first real placement (place() calls begin()),
+        // and is restored exactly once here, however many blocks were placed this cycle.
+        try {
+            for (BlockPos pos : positions) {
+                if (placed >= blocksPerTick.get()) break;
 
-            if (attack.get()) {
-                for (EndCrystal crystal : mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(pos))) {
-                    if (!canRotateAgain(rotated)) return placed > 0;
+                if (attack.get()) {
+                    for (EndCrystal crystal : mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(pos))) {
+                        if (!canRotateAgain(rotated)) return placed > 0;
 
-                    if (rotate.get()) {
-                        if (!lookAt(RotationManager.getRotationsToEntity(crystal))) return placed > 0;
-                        rotated++;
+                        if (rotate.get()) {
+                            if (!lookAt(RotationManager.getRotationsToEntity(crystal))) return placed > 0;
+                            rotated++;
+                        }
+
+                        mc.gameMode.attack(mc.player, crystal);
+                        mc.player.swing(InteractionHand.MAIN_HAND);
+                        afterAction();
                     }
+                }
 
-                    mc.gameMode.attack(mc.player, crystal);
-                    mc.player.swing(InteractionHand.MAIN_HAND);
-                    afterAction();
+                if (!canRotateAgain(rotated)) break;
+
+                if (place(pos, item)) {
+                    placed++;
+                    if (rotate.get()) rotated++;
+                    afterAction(); // still swapped in here, so the flush goes out with the right item
+                } else if (rotationRejected) {
+                    break; // the rest would be rejected too
                 }
             }
-
-            if (!canRotateAgain(rotated)) break;
-
-            if (place(pos, item)) {
-                placed++;
-                if (rotate.get()) rotated++;
-                afterAction();
-            } else if (rotationRejected) {
-                break; // the rest would be rejected too
-            }
+        } finally {
+            SwapManager.get().end();
         }
 
         return placed > 0;
@@ -268,14 +282,13 @@ public class AutoTrapPlus extends Module {
         boolean offhand = item.isOffhand();
         InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
 
-        if (!offhand) InvUtils.swap(item.slot(), true);
+        // CHANGED: swap once per cycle (begin only swaps the first time); cycle() restores it.
+        if (!SwapManager.get().begin(item, swapMode.get())) return false;
 
         mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
             placement.hit(), placement.face(), placement.neighbour(), false
         ));
         mc.player.swing(hand);
-
-        if (!offhand) InvUtils.swapBack();
 
         long now = System.currentTimeMillis();
         placedAt.put(pos, now);
@@ -347,7 +360,7 @@ public class AutoTrapPlus extends Module {
     }
 
     // ------------------------------------------------------------------
-    // Targeting and position planning (unchanged)
+    // Targeting and position planning
     // ------------------------------------------------------------------
 
     private void trackLogouts() {
@@ -378,8 +391,18 @@ public class AutoTrapPlus extends Module {
     }
 
     private List<BlockPos> getPositions() {
-        List<BlockPos> positions = collect(new HashSet<>(), BlockPos.containing(targetPos(target)));
+        List<BlockPos> cells = footprint();
+        Set<BlockPos> cellSet = new HashSet<>(cells);
+        Set<BlockPos> visited = new HashSet<>(cells);
+        Set<BlockPos> unique = new LinkedHashSet<>();
+        for (BlockPos cell : cells) unique.addAll(collect(visited, cell, cellSet));
+
+        List<BlockPos> positions = new ArrayList<>(unique);
         positions.removeIf(this::shouldSkip);
+        if (opening.get()) {
+            BlockPos gap = openingPos(cells);
+            if (gap != null) positions.remove(gap);
+        }
         sort(positions);
 
         AABB top = topBounds(target);
@@ -393,7 +416,37 @@ public class AutoTrapPlus extends Module {
         return positions;
     }
 
-    private List<BlockPos> collect(Set<BlockPos> visited, BlockPos origin) {
+    /** Every block column the target's (predicted) hitbox touches, at feet level. */
+    private List<BlockPos> footprint() {
+        Vec3 pos = targetPos(target);
+        int y = BlockPos.containing(pos).getY();
+        List<BlockPos> cells = new ArrayList<>();
+        if (!expand.get()) {
+            cells.add(BlockPos.containing(pos));
+            return cells;
+        }
+        double hw = target.getBbWidth() / 2.0;
+        int x0 = Mth.floor(pos.x - hw), x1 = Math.max(x0, Mth.floor(pos.x + hw - 1.0E-4));
+        int z0 = Mth.floor(pos.z - hw), z1 = Math.max(z0, Mth.floor(pos.z + hw - 1.0E-4));
+        for (int x = x0; x <= x1; x++) {
+            for (int z = z0; z <= z1; z++) cells.add(new BlockPos(x, y, z));
+        }
+        return cells;
+    }
+
+    /** The feet-level block next to the footprint on the side facing you, closest to you. */
+    private BlockPos openingPos(List<BlockPos> cells) {
+        double dx = mc.player.getX() - target.getX(), dz = mc.player.getZ() - target.getZ();
+        Direction dir = Math.abs(dx) > Math.abs(dz)
+            ? (dx > 0 ? Direction.EAST : Direction.WEST)
+            : (dz > 0 ? Direction.SOUTH : Direction.NORTH);
+        Set<BlockPos> set = new HashSet<>(cells);
+        Vec3 eyes = mc.player.getEyePosition();
+        return cells.stream().map(c -> c.relative(dir)).filter(p -> !set.contains(p))
+            .min(Comparator.comparingDouble(p -> eyes.distanceToSqr(Vec3.atCenterOf(p)))).orElse(null);
+    }
+
+    private List<BlockPos> collect(Set<BlockPos> visited, BlockPos origin, Set<BlockPos> footprint) {
         List<BlockPos> out = new ArrayList<>();
         visited.add(origin);
         int h = (int) Math.ceil(target.getBbHeight());
@@ -410,10 +463,11 @@ public class AutoTrapPlus extends Module {
 
         for (int[] o : offsets) {
             BlockPos p = origin.offset(o[0], o[1], o[2]);
+            if ((o[0] != 0 || o[2] != 0) && footprint.contains(p.atY(origin.getY()))) continue;
             if (!mc.level.getBlockState(p).canBeReplaced()) continue;
 
             if (o[1] == 0 && !visited.contains(p) && !mc.level.getEntitiesOfClass(Player.class, new AABB(p)).isEmpty()) {
-                out.addAll(collect(visited, p));
+                out.addAll(collect(visited, p, footprint));
                 continue;
             }
 
@@ -491,7 +545,9 @@ public class AutoTrapPlus extends Module {
         if (!predict.get() || ghosts.containsValue(p) || mc.getConnection() == null) return p.position();
         PlayerInfo info = mc.getConnection().getPlayerInfo(mc.player.getUUID());
         int ticks = info == null ? 0 : Mth.clamp(info.getLatency() / 50, 0, 5);
-        return p.position().add((p.getX() - p.xo) * ticks, 0, (p.getZ() - p.zo) * ticks);
+        if (ticks <= 0) return p.position();
+        AABB box = MovementPredictionManager.get().getPredictedBoundingBox(p, ticks - 1);
+        return new Vec3((box.minX + box.maxX) / 2.0, p.getY(), (box.minZ + box.maxZ) / 2.0);
     }
 
     private Player findTarget() {

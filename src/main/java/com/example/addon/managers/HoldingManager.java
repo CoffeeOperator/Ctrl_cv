@@ -14,6 +14,10 @@ import java.util.function.Predicate;
 
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 
+/**
+ * Read-only view of what the SERVER thinks we are holding.
+ * Answers "what is held?". It never swaps anything; that is the SwapManager's job.
+ */
 public class HoldingManager {
     private static final HoldingManager INSTANCE = new HoldingManager();
     private int slot = -1;
@@ -43,6 +47,11 @@ public class HoldingManager {
     @EventHandler
     private void onJoin(GameJoinedEvent event) {
         slot = -1;
+    }
+
+    /** Called by the SwapManager right after it swaps, so we never depend on the packet event arriving in time. */
+    void setSlot(int newSlot) {
+        slot = newSlot;
     }
 
     public int getSlot() {

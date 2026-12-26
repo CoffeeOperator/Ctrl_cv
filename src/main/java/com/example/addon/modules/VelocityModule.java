@@ -36,6 +36,9 @@ public class VelocityModule extends Module {
     private final Setting<Mode> mode = sgGeneral.add(new EnumSetting.Builder<Mode>()
         .name("mode").description("Plain scales knockback. Grim cancels it and sends block compensation packets.")
         .defaultValue(Mode.Plain).build());
+    private final Setting<Boolean> phaseOnly = sgGeneral.add(new BoolSetting.Builder()
+        .name("phase-only").description("Only work while your hitbox is inside a block.")
+        .defaultValue(true).build());
     private final Setting<Double> horizontal = sgGeneral.add(new DoubleSetting.Builder()
         .name("horizontal").description("Percent of horizontal knockback to keep.")
         .defaultValue(0).min(0).max(100).sliderMax(100)
@@ -52,6 +55,8 @@ public class VelocityModule extends Module {
         .defaultValue(false)
         .visible(() -> mode.get() == Mode.Grim || movementSync()).build());
 
+    private final Setting<Boolean> knockback = sgSources.add(new BoolSetting.Builder()
+        .name("knockback").description("Apply velocity handling to knockback.").defaultValue(true).build());
     private final Setting<Boolean> explosions = sgSources.add(new BoolSetting.Builder()
         .name("explosions").description("Apply velocity handling to explosion knockback.").defaultValue(true).build());
     private final Setting<Boolean> entityPush = sgSources.add(new BoolSetting.Builder()
@@ -85,17 +90,24 @@ public class VelocityModule extends Module {
         }
     }
 
+    private boolean phaseMet() {
+        if (!phaseOnly.get()) return true;
+        if (mc.player == null || mc.level == null) return false;
+        return mc.level.getBlockCollisions(mc.player, mc.player.getBoundingBox()).iterator().hasNext();
+    }
+
     public boolean shouldCancelEntityPush() {
-        return isActive() && entityPush.get();
+        return isActive() && entityPush.get() && phaseMet();
     }
 
     public boolean shouldCancelBlockPush() {
-        return isActive() && blockPush.get();
+        return isActive() && blockPush.get() && phaseMet();
     }
 
     public boolean onEntityMotion(ClientboundSetEntityMotionPacket packet) {
         if (!isActive() || mc.player == null || mc.level == null) return false;
         if (packet.id() != mc.player.getId()) return false;
+        if (!knockback.get() || !phaseMet()) return false;
 
         if (mode.get() == Mode.Grim) {
             if (grimShouldLeaveMotion()) return false;
@@ -118,7 +130,7 @@ public class VelocityModule extends Module {
     }
 
     public Vec3 modifyExplosionMotion(Vec3 before, Vec3 after) {
-        if (!isActive() || !explosions.get() || mc.player == null || mc.level == null) return after;
+        if (!isActive() || !explosions.get() || mc.player == null || mc.level == null || !phaseMet()) return after;
         Vec3 added = after.subtract(before);
         if (added.lengthSqr() == 0.0) return after;
 
@@ -158,6 +170,7 @@ public class VelocityModule extends Module {
     @EventHandler(priority = EventPriority.LOWEST)
     private void onTick(TickEvent.Pre event) {
         if (mc.player == null || mc.level == null || mode.get() != Mode.Grim) return;
+        if (!compensationPending && !phaseMet()) return;
         if (mc.player.tickCount > 20 && !grimShouldLeaveMotion()) sendBlockCompensation();
     }
 

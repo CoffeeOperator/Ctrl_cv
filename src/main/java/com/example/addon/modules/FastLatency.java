@@ -13,24 +13,24 @@ import net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket;
 import net.minecraft.network.protocol.game.ServerboundCommandSuggestionPacket;
 
 public class FastLatency extends Module {
-    private static final int ID = 1000;
     private static final long TIMEOUT_MS = 1000L;
+    private static final int BASE_ID = 1000;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
     private final Setting<Double> delay = sgGeneral.add(new DoubleSetting.Builder()
         .name("delay")
-        .description("Milliseconds between latency checks.")
-        .defaultValue(100.0)
-        .min(0.0)
-        .sliderMax(1000.0)
+        .description("Milliseconds between latency checks. Low values can get you kicked.")
+        .defaultValue(1000.0)
+        .min(100.0)
+        .sliderMax(5000.0)
         .build()
     );
 
     private final Setting<Boolean> fastKeepAlive = sgGeneral.add(new BoolSetting.Builder()
         .name("fast-keep-alive")
         .description("Replies to keep-alive packets immediately instead of waiting for the main thread.")
-        .defaultValue(true)
+        .defaultValue(false)
         .build()
     );
 
@@ -54,6 +54,7 @@ public class FastLatency extends Module {
     private volatile long sentAt;
     private volatile boolean pending;
     private volatile int latency;
+    private volatile int currentId = BASE_ID;
 
     public FastLatency() {
         super(AddonTemplate.CATEGORY, "fast-latency", "Measures round-trip latency and answers keep-alives instantly.");
@@ -64,6 +65,7 @@ public class FastLatency extends Module {
         pending = false;
         latency = 0;
         sentAt = 0L;
+        currentId = BASE_ID;
     }
 
     @EventHandler
@@ -76,7 +78,8 @@ public class FastLatency extends Module {
 
         sentAt = now;
         pending = true;
-        mc.getConnection().send(new ServerboundCommandSuggestionPacket(ID, "/w "));
+        currentId++;
+        mc.getConnection().send(new ServerboundCommandSuggestionPacket(currentId, "/w "));
     }
 
     @EventHandler
@@ -88,15 +91,20 @@ public class FastLatency extends Module {
             event.cancel();
             return;
         }
-        if (!(event.packet instanceof ClientboundCommandSuggestionsPacket packet) || packet.id() != ID || !pending) return;
+
+        if (!(event.packet instanceof ClientboundCommandSuggestionsPacket packet)) return;
+        if (!pending || packet.id() != currentId) return;
 
         int ping = (int) ((System.nanoTime() - sentAt) / 1_000_000L);
         pending = false;
+        event.cancel();
 
-        if (spikeNotifier.get() && latency > 0 && ping - latency > threshold.get()) {
-            ChatUtils.info("Your ping has spiked to (highlight)%dms(default) from (highlight)%dms(default)!", ping, latency);
-        }
+        int previous = latency;
         latency = ping;
+
+        if (spikeNotifier.get() && previous > 0 && ping - previous > threshold.get()) {
+            mc.execute(() -> ChatUtils.info("Your ping has spiked to (highlight)%dms(default) from (highlight)%dms(default)!", ping, previous));
+        }
     }
 
     @Override

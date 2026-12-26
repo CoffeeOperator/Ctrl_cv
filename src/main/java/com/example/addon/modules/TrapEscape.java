@@ -3,6 +3,7 @@ package com.example.addon.modules;
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
@@ -37,8 +38,10 @@ public class TrapEscape extends Module {
     private final Setting<Boolean> rotate = sg.add(new BoolSetting.Builder()
         .name("rotate").description("Rotate when placing and interacting.").defaultValue(true).build());
 
-    private final Setting<Boolean> onlyTrapped = sg.add(new BoolSetting.Builder()
-        .name("only-trapped").description("Only run when webbed or capped.").defaultValue(true).build());
+    // CHANGED: new setting. Normal = swap to the trapdoor and stay. Silent = swap in, place, swap back.
+    private final Setting<SwapManager.Mode> swapMode = sg.add(new EnumSetting.Builder<SwapManager.Mode>()
+        .name("swap-mode").description("Normal stays on the trapdoor after swapping. Silent swaps in, places, and swaps back.")
+        .defaultValue(SwapManager.Mode.Silent).build());
 
     private final Setting<Integer> delay = sg.add(new IntSetting.Builder()
         .name("delay").description("Ticks between actions.").defaultValue(1).min(0).sliderMax(10).build());
@@ -50,7 +53,7 @@ public class TrapEscape extends Module {
     private boolean actPending;
 
     public TrapEscape() {
-        super(AddonTemplate.CATEGORY, "trap-escape", "Mines webs and places a trapdoor to force crawling out of a hole.");
+        super(AddonTemplate.CATEGORY, "trap-escape", "Mines webs, then places a trapdoor above you to force crawling.");
     }
 
     @Override
@@ -64,7 +67,6 @@ public class TrapEscape extends Module {
         actPending = false;
     }
 
-    // Planning: only decides whether this is an action tick
     @EventHandler
     private void onTick(TickEvent.Pre event) {
         actPending = false;
@@ -78,7 +80,6 @@ public class TrapEscape extends Module {
         actPending = true;
     }
 
-    // Acting: rotation and placement happen here so the manager can order them
     @EventHandler
     private void onRotationRequest(RotationRequestEvent event) {
         if (!actPending) return;
@@ -87,56 +88,61 @@ public class TrapEscape extends Module {
         if (mc.player == null || mc.level == null) return;
 
         BlockPos feet = mc.player.blockPosition();
-        BlockPos eye = BlockPos.containing(mc.player.getEyePosition());
+        BlockPos head = feet.above();
+        BlockState state = mc.level.getBlockState(head);
 
-        if (!inHole(feet)) return;
-
-        boolean feetWeb = isWeb(feet), eyeWeb = isWeb(eye);
-        boolean capped = !mc.level.getBlockState(eye.above()).isAir();
-        if (onlyTrapped.get() && !feetWeb && !eyeWeb && !capped) return;
-
-        timer = delay.get();
-
-        // Breaking never rotated before, so it still doesn't
-        if (feetWeb) { BlockUtils.breakBlock(feet, true); return; }
-        if (eyeWeb) { BlockUtils.breakBlock(eye, true); return; }
-
-        BlockState state = mc.level.getBlockState(eye);
-        if (state.getBlock() instanceof TrapDoorBlock) {
-            if (state.getValue(BlockStateProperties.OPEN)) {
-                Vec3 hitPos = Vec3.atCenterOf(eye);
-
-                if (rotate.get() && !look(hitPos)) return;
-
-                BlockUtils.interact(new BlockHitResult(hitPos, Direction.UP, eye, false), InteractionHand.MAIN_HAND, true);
-            }
+        if (state.getBlock() instanceof TrapDoorBlock && !state.getValue(BlockStateProperties.OPEN)) {
+            info("Trapdoor closed, crawling.");
+            toggle();
             return;
         }
 
-        if (!state.canBeReplaced()) return;
+        timer = delay.get();
+
+        if (isWeb(feet)) { BlockUtils.breakBlock(feet, true); return; }
+        if (isWeb(head)) { BlockUtils.breakBlock(head, true); return; }
+
+        if (state.getBlock() instanceof TrapDoorBlock) {
+            Vec3 hitPos = Vec3.atCenterOf(head);
+            if (rotate.get() && !look(hitPos)) return;
+
+            BlockUtils.interact(new BlockHitResult(hitPos, Direction.UP, head, false), InteractionHand.MAIN_HAND, true);
+            return;
+        }
+
+        if (!state.canBeReplaced()) {
+            warning("Head block is blocked.");
+            toggle();
+            return;
+        }
 
         FindItemResult trapdoor = InvUtils.findInHotbar(s -> s.getItem() instanceof BlockItem b && b.getBlock() instanceof TrapDoorBlock);
-        if (!trapdoor.found()) return;
+        if (!trapdoor.found()) {
+            warning("No trapdoor in hotbar.");
+            toggle();
+            return;
+        }
 
-        Placement placement = findPlacement(eye);
-        if (placement == null) return;
+        Placement placement = findPlacement(head);
+        if (placement == null) {
+            warning("No side block to place against.");
+            toggle();
+            return;
+        }
 
         if (rotate.get() && !look(placement.hit())) return;
 
-        boolean offhand = trapdoor.isOffhand();
-        InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        InteractionHand hand = trapdoor.isOffhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
 
-        if (!offhand) InvUtils.swap(trapdoor.slot(), true);
-
-        mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
-            placement.hit(), placement.face(), placement.neighbour(), false
-        ));
-        mc.player.swing(hand);
-
-        if (!offhand) InvUtils.swapBack();
+        // CHANGED: SwapManager does the swap. If it can't bring the trapdoor into use, nothing is placed.
+        SwapManager.get().run(trapdoor, swapMode.get(), () -> {
+            mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
+                placement.hit(), placement.face(), placement.neighbour(), false
+            ));
+            mc.player.swing(hand);
+        });
     }
 
-    /** Returns false if a higher priority module owns this tick's rotation; retries next tick without the delay. */
     private boolean look(Vec3 hit) {
         if (RotationManager.get().requestRotation(RotationManager.getRotationsToPosition(hit), ROTATION_PRIORITY)) return true;
 
@@ -144,18 +150,24 @@ public class TrapEscape extends Module {
         return false;
     }
 
-    private Placement findPlacement(BlockPos pos) {
+    private Placement findPlacement(BlockPos head) {
+        BlockPos cap = head.above();
+        BlockState capState = mc.level.getBlockState(cap);
+
+        if (!capState.canBeReplaced() && !isClickable(capState)) {
+            return new Placement(cap, Direction.DOWN, new Vec3(head.getX() + 0.5, head.getY() + 1.0, head.getZ() + 0.5));
+        }
+
         Vec3 eyes = mc.player.getEyePosition();
         Placement best = null;
         double bestDistance = Double.MAX_VALUE;
 
-        for (Direction d : Direction.values()) {
-            BlockPos neighbour = pos.relative(d);
+        for (Direction d : Direction.Plane.HORIZONTAL) {
+            BlockPos neighbour = head.relative(d);
             BlockState state = mc.level.getBlockState(neighbour);
             if (state.canBeReplaced() || isClickable(state)) continue;
 
-            // The face of pos that touches the neighbour is also the neighbour's opposite face
-            Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            Vec3 hit = new Vec3(head.getX() + 0.5 + d.getStepX() * 0.5, head.getY() + 0.25, head.getZ() + 0.5 + d.getStepZ() * 0.5);
             double distance = eyes.distanceToSqr(hit);
 
             if (distance < bestDistance) {
@@ -166,7 +178,6 @@ public class TrapEscape extends Module {
 
         return best;
     }
-
     private boolean isClickable(BlockState state) {
         Block block = state.getBlock();
         return block instanceof EntityBlock
@@ -181,12 +192,5 @@ public class TrapEscape extends Module {
 
     private boolean isWeb(BlockPos pos) {
         return mc.level.getBlockState(pos).is(Blocks.COBWEB);
-    }
-
-    private boolean inHole(BlockPos pos) {
-        for (Direction d : Direction.Plane.HORIZONTAL) {
-            if (mc.level.getBlockState(pos.relative(d)).getCollisionShape(mc.level, pos.relative(d)).isEmpty()) return false;
-        }
-        return true;
     }
 }

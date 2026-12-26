@@ -2,11 +2,12 @@ package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
-import com.example.addon.managers.HoldingManager;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.registries.Registries;
@@ -165,7 +166,8 @@ public class AutoExpPlus extends Module {
         restoreInventorySwap();
 
         if (mode.get() == SwapMode.Normal && mc.player.getInventory().getSelectedSlot() != originalSlot) {
-            InvUtils.swap(originalSlot, false);
+            // CHANGED: through SwapManager so the HoldingManager stays in sync
+            SwapManager.get().swap(originalSlot, false);
         }
     }
 
@@ -238,26 +240,26 @@ public class AutoExpPlus extends Module {
 
         ticksSinceThrow = 0;
         throwBottles(pendingHand, pendingSlot);
-
-        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+        // CHANGED: the rotation flush now happens inside throwBottles, while the bottles are still swapped in.
     }
 
     private void throwBottles(InteractionHand hand, int slot) {
-        boolean silent = mode.get() == SwapMode.Silent;
-        boolean swapped = false;
+        Runnable throwAll = () -> {
+            for (int i = 0; i < frequency.get(); i++) mc.gameMode.useItem(mc.player, hand);
+            mc.player.swing(hand);
 
+            // Flush while the bottles are still held, so the queued action goes out with the right item.
+            if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+        };
+
+        // CHANGED: all swapping goes through SwapManager; the old HoldingManager check is gone.
         if (hand == InteractionHand.MAIN_HAND && slot != -1) {
-            if (slot != mc.player.getInventory().getSelectedSlot()) swapped = InvUtils.swap(slot, silent);
-            if (HoldingManager.get().getSlot() != slot) {
-                if (swapped && silent) InvUtils.swapBack();
-                return;
-            }
+            SwapManager.Mode swap = mode.get() == SwapMode.Silent ? SwapManager.Mode.Silent : SwapManager.Mode.Normal;
+            SwapManager.get().run(new FindItemResult(slot, 1), swap, throwAll);
+            return;
         }
 
-        for (int i = 0; i < frequency.get(); i++) mc.gameMode.useItem(mc.player, hand);
-        mc.player.swing(hand);
-
-        if (swapped && silent) InvUtils.swapBack();
+        throwAll.run();
     }
 
     private boolean shouldPause() {

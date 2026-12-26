@@ -2,7 +2,9 @@ package com.example.addon.mixin;
 
 import com.example.addon.events.ClientEvents;
 import com.example.addon.events.SendPositionEvent;
+import com.example.addon.modules.VelocityModule;
 import meteordevelopment.meteorclient.MeteorClient;
+import meteordevelopment.meteorclient.systems.modules.Modules;
 import net.minecraft.client.player.LocalPlayer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -47,5 +49,11 @@ public abstract class LocalPlayerMixin {
         }
 
         MeteorClient.EVENT_BUS.post(new SendPositionEvent(SendPositionEvent.Stage.POST));
+    }
+
+    @Inject(method = "moveTowardsClosestSpace", at = @At("HEAD"), cancellable = true)
+    private void addon$blockPush(double x, double z, CallbackInfo ci) {
+        VelocityModule velocity = Modules.get().get(VelocityModule.class);
+        if (velocity != null && velocity.shouldCancelBlockPush()) ci.cancel();
     }
 }

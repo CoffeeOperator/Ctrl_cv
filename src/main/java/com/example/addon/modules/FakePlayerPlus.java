@@ -9,14 +9,14 @@ import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.settings.SettingGroup;
 import meteordevelopment.meteorclient.settings.StringSetting;
-import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.systems.modules.combat.Criticals;
 import meteordevelopment.meteorclient.utils.entity.DamageUtils;
 import meteordevelopment.orbit.EventHandler;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.player.RemotePlayer;
-import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
@@ -52,7 +52,7 @@ public class FakePlayerPlus extends Module {
     private final Setting<Boolean> autoTotem = sgGeneral.add(new BoolSetting.Builder()
         .name("auto-totem")
         .description("Keeps a totem in the fake player's offhand.")
-        .defaultValue(false)
+        .defaultValue(true)
         .build()
     );
 
@@ -98,6 +98,10 @@ public class FakePlayerPlus extends Module {
             }
         }
 
+        if (autoTotem.get()) {
+            fakePlayer.setItemSlot(EquipmentSlot.OFFHAND, new ItemStack(Items.TOTEM_OF_UNDYING));
+        }
+
         mc.level.addEntity(fakePlayer);
         fakePlayer.addEffect(new MobEffectInstance(MobEffects.REGENERATION, 9999, 2));
         fakePlayer.addEffect(new MobEffectInstance(MobEffects.ABSORPTION, 9999, 4));
@@ -122,17 +126,23 @@ public class FakePlayerPlus extends Module {
     private void onPacketReceive(PacketEvent.Receive event) {
         if (fakePlayer == null || mc.level == null) return;
         if (!(event.packet instanceof ClientboundExplodePacket explosion)) return;
-        if (fakePlayer.hurtTime != 0) return;
 
         Vec3 center = explosion.center();
-        double damage = DamageUtils.crystalDamage(
-            fakePlayer,
-            fakePlayer.position(),
-            fakePlayer.getBoundingBox(),
-            center,
-            DamageUtils.HIT_FACTORY
-        );
-        applyDamage(damage);
+
+        // packet events can run off the main thread, so do the entity work on it
+        mc.execute(() -> {
+            if (fakePlayer == null || mc.level == null) return;
+            if (fakePlayer.hurtTime != 0) return;
+
+            double damage = DamageUtils.crystalDamage(
+                fakePlayer,
+                fakePlayer.position(),
+                fakePlayer.getBoundingBox(),
+                center,
+                DamageUtils.HIT_FACTORY
+            );
+            applyDamage(damage);
+        });
     }
 
     @EventHandler
@@ -213,7 +223,23 @@ public class FakePlayerPlus extends Module {
 
         fakePlayer.setItemSlot(slot, ItemStack.EMPTY);
         fakePlayer.setHealth(10f);
-        fakePlayer.handleEntityEvent((byte) 35); // totem pop animation + sound
+
+        sendPopPacket();
+    }
+
+    /**
+     * Handles the same "totem used" status packet (event 35) a real server sends,
+     * so the client plays the particles and sound the normal way.
+     */
+    private void sendPopPacket() {
+        ClientPacketListener listener = mc.getConnection();
+        if (listener == null) {
+            fakePlayer.handleEntityEvent((byte) 35);
+            return;
+        }
+
+        ClientboundEntityEventPacket packet = new ClientboundEntityEventPacket(fakePlayer, (byte) 35);
+        packet.handle(listener);
     }
 
     private record PlayerState(double x, double y, double z, float yaw, float pitch) {

@@ -1,9 +1,11 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import java.util.Collections;
 import com.example.addon.events.RotationRequestEvent;
 import com.example.addon.managers.MovementPredictionManager;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.friends.Friends;
@@ -85,6 +87,12 @@ public class WebAura extends Module {
         .defaultValue(false)
         .build());
 
+    private final Setting<Boolean> airPlace = sgGeneral.add(new BoolSetting.Builder()
+        .name("air-place")
+        .description("Place against empty space when no supporting block exists.")
+        .defaultValue(true)
+        .build());
+
     // Target
     private final Setting<Double> range = sgTarget.add(new DoubleSetting.Builder()
         .name("range")
@@ -144,6 +152,7 @@ public class WebAura extends Module {
     private boolean actPending;
     private boolean rotationRejected;
     private int rotated;
+    private boolean headNext;
 
     public WebAura() {
         // Swap to Categories.Combat if you don't want your addon category
@@ -205,6 +214,7 @@ public class WebAura extends Module {
 
         List<BlockPos> positions = getPlacementPositions();
         if (positions.isEmpty()) return;
+        if (headNext) Collections.reverse(positions);
 
         FindItemResult web = alternative.get()
             ? InvUtils.find(Items.COBWEB)
@@ -218,14 +228,14 @@ public class WebAura extends Module {
         for (BlockPos pos : positions) {
             if (placed >= blocksPerTick.get() || !canRotateAgain()) break;
 
-            if (placeWeb(pos, web)) {
-                placed++;
-            } else if (rotationRejected) {
-                break; // the rest would be rejected too
-            }
+            if (placeWeb(pos, web)) placed++;
+            else if (rotationRejected) break;
         }
 
-        if (placed > 0) timer = delay.get();
+        if (placed > 0) {
+            timer = delay.get();
+            headNext = !headNext;
+        }
     }
 
     /** In Motion mode only one rotation exists per tick, so only one rotated placement may happen. */
@@ -255,23 +265,13 @@ public class WebAura extends Module {
 
         BlockHitResult hit = new BlockHitResult(placement.hit(), placement.face(), placement.neighbour(), false);
 
-        if (web.isOffhand()) {
-            use(InteractionHand.OFF_HAND, hit);
-        } else if (web.isHotbar()) {
-            InvUtils.swap(web.slot(), true);
-            use(InteractionHand.MAIN_HAND, hit);
-            InvUtils.swapBack();
-        } else {
-            // Alternative: bring the web from the inventory into the current hotbar slot, place, swap back.
-            // While the manager is collecting, these clicks are queued and replayed in order around the
-            // placement packet, so the server sees: swap in, place, swap back.
-            int selected = mc.player.getInventory().getSelectedSlot();
-            InvUtils.quickSwap().fromId(selected).to(web.slot());
-            use(InteractionHand.MAIN_HAND, hit);
-            InvUtils.quickSwap().fromId(selected).to(web.slot());
-        }
+        // Flush the rotation queue while the web is still swapped in, then SwapManager swaps back.
+        boolean ran = SwapManager.get().run(web, SwapManager.Mode.Silent, () -> {
+            use(web.isOffhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND, hit);
+            afterAction();
+        });
+        if (!ran) return false;
 
-        afterAction();
         return true;
     }
 
@@ -282,25 +282,28 @@ public class WebAura extends Module {
 
     private Placement findPlacement(BlockPos pos) {
         Vec3 eyes = mc.player.getEyePosition();
-        Placement best = null;
-        double bestDistance = Double.MAX_VALUE;
+        Placement solid = null, air = null;
+        double solidDist = Double.MAX_VALUE, airDist = Double.MAX_VALUE;
 
         for (Direction d : Direction.values()) {
             BlockPos neighbour = pos.relative(d);
             BlockState state = mc.level.getBlockState(neighbour);
-            if (state.canBeReplaced() || isClickable(state)) continue;
+            boolean replaceable = state.canBeReplaced();
+            if (!replaceable && isClickable(state)) continue;
 
-            // The face of pos that touches the neighbour is also the neighbour's opposite face
             Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
-            double distance = eyes.distanceToSqr(hit);
+            double dist = eyes.distanceToSqr(hit);
+            Placement p = new Placement(neighbour, d.getOpposite(), hit);
 
-            if (distance < bestDistance) {
-                bestDistance = distance;
-                best = new Placement(neighbour, d.getOpposite(), hit);
+            if (replaceable) {
+                if (dist < airDist) { airDist = dist; air = p; }
+            } else if (dist < solidDist) {
+                solidDist = dist;
+                solid = p;
             }
         }
 
-        return best;
+        return solid != null ? solid : airPlace.get() ? air : null;
     }
 
     private boolean isClickable(BlockState state) {

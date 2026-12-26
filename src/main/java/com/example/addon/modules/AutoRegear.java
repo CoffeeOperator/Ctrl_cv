@@ -1,13 +1,15 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
@@ -21,8 +23,18 @@ import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.AnvilBlock;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CraftingTableBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -30,6 +42,10 @@ import java.util.List;
 
 public class AutoRegear extends Module {
     private enum State { FIND_CHEST, PLACE_CHEST, WAIT_PLACE, WAIT_CHEST, TAKE, PLACE, OPEN, WAIT_SHULKER }
+
+    private record Placement(BlockPos neighbour, Direction face, Vec3 hit) {}
+
+    private static final int ROTATION_PRIORITY = 50;
 
     private final SettingGroup sg = settings.getDefaultGroup();
 
@@ -42,6 +58,12 @@ public class AutoRegear extends Module {
     private final Setting<Integer> chestSlot = sg.add(new IntSetting.Builder()
         .name("chest-slot").description("Hotbar slot 1-9 for the ender chest, 0 keeps selected.")
         .defaultValue(0).range(0, 9).sliderMax(9).build());
+    // CHANGED: new settings, since placing and opening now go through the RotationManager and SwapManager
+    private final Setting<Boolean> rotate = sg.add(new BoolSetting.Builder()
+        .name("rotate").description("Rotate when placing and opening, through the RotationManager.").defaultValue(true).build());
+    private final Setting<SwapManager.Mode> swapMode = sg.add(new EnumSetting.Builder<SwapManager.Mode>()
+        .name("swap-mode").description("Normal stays on the block after swapping. Silent swaps in, places, and swaps back.")
+        .defaultValue(SwapManager.Mode.Silent).build());
     private final Setting<List<Item>> colors = sg.add(new ItemListSetting.Builder()
         .name("kit-colors").description("Shulker colors to grab.")
         .filter(i -> i instanceof BlockItem b && b.getBlock() instanceof ShulkerBoxBlock).build());
@@ -53,6 +75,7 @@ public class AutoRegear extends Module {
     private State state;
     private int timer, age;
     private BlockPos chest, shulker;
+    private boolean actPending;
 
     public AutoRegear() {
         super(AddonTemplate.CATEGORY, "auto-regear", "Grabs a kit from an ender chest, places it and opens it.");
@@ -63,21 +86,47 @@ public class AutoRegear extends Module {
         state = State.FIND_CHEST;
         timer = age = 0;
         chest = shulker = null;
+        actPending = false;
     }
+
+    @Override
+    public void onDeactivate() {
+        actPending = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Timing (every tick): count down, and decide whether a step runs this tick
+    // ------------------------------------------------------------------
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
+        actPending = false;
         if (mc.player == null || mc.level == null) return;
         if (++age > timeout.get()) { error("Timed out."); toggle(); return; }
         if (timer-- > 0) return;
         timer = delay.get();
+        actPending = true;
+    }
 
+    // ------------------------------------------------------------------
+    // Acting: the step runs here so the RotationManager can order it
+    // ------------------------------------------------------------------
+
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (!actPending) return;
+        actPending = false;
+
+        if (mc.player == null || mc.level == null) return;
+        step();
+    }
+
+    private void step() {
         switch (state) {
             case FIND_CHEST -> {
                 chest = findChest();
                 if (chest == null) { state = State.PLACE_CHEST; return; }
-                interact(chest);
-                state = State.WAIT_CHEST;
+                if (interact(chest)) state = State.WAIT_CHEST;
             }
             case PLACE_CHEST -> {
                 FindItemResult ec = InvUtils.find(s -> s.is(Items.ENDER_CHEST), 0, 35);
@@ -89,15 +138,14 @@ public class AutoRegear extends Module {
                 }
                 BlockPos spot = findSpot();
                 if (spot == null) { error("No place spot."); toggle(); return; }
-                if (BlockUtils.place(spot, ec, 50)) {
+                if (placeBlock(spot, ec)) {
                     chest = spot;
                     state = State.WAIT_PLACE;
                 }
             }
             case WAIT_PLACE -> {
                 if (!mc.level.getBlockState(chest).is(Blocks.ENDER_CHEST)) return;
-                interact(chest);
-                state = State.WAIT_CHEST;
+                if (interact(chest)) state = State.WAIT_CHEST;
             }
             case WAIT_CHEST -> {
                 if (mc.player.containerMenu instanceof ChestMenu m && m.getRowCount() >= 3) state = State.TAKE;
@@ -125,15 +173,14 @@ public class AutoRegear extends Module {
                 }
                 BlockPos spot = findSpot();
                 if (spot == null) { error("No place spot."); toggle(); return; }
-                if (BlockUtils.place(spot, kit, 50)) {
+                if (placeBlock(spot, kit)) {
                     shulker = spot;
                     state = State.OPEN;
                 }
             }
             case OPEN -> {
                 if (!(mc.level.getBlockState(shulker).getBlock() instanceof ShulkerBoxBlock)) return;
-                interact(shulker);
-                state = State.WAIT_SHULKER;
+                if (interact(shulker)) state = State.WAIT_SHULKER;
             }
             case WAIT_SHULKER -> {
                 if (!(mc.player.containerMenu instanceof ShulkerBoxMenu)) return;
@@ -179,11 +226,77 @@ public class AutoRegear extends Module {
         return null;
     }
 
-    private void interact(BlockPos p) {
-        Rotations.rotate(Rotations.getYaw(p), Rotations.getPitch(p), () -> {
-            mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND,
-                new BlockHitResult(Vec3.atCenterOf(p), Direction.UP, p, false));
-            mc.player.swing(InteractionHand.MAIN_HAND);
+    // ------------------------------------------------------------------
+    // Placing and opening (RotationManager + SwapManager)
+    // ------------------------------------------------------------------
+
+    private void afterAction() {
+        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
+
+    /** Places the item at pos. Returns false if nothing was placed (no side to click, rotation rejected, swap failed). */
+    private boolean placeBlock(BlockPos pos, FindItemResult item) {
+        Placement placement = findPlacement(pos);
+        if (placement == null) return false;
+
+        if (rotate.get() && !RotationManager.get().requestRotation(
+            RotationManager.getRotationsToPosition(placement.hit()), ROTATION_PRIORITY)) return false;
+
+        InteractionHand hand = item.isOffhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+
+        // Flush inside the swap so the queued action goes out with the item still held.
+        return SwapManager.get().run(item, swapMode.get(), () -> {
+            mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
+                placement.hit(), placement.face(), placement.neighbour(), false
+            ));
+            mc.player.swing(hand);
+            afterAction();
         });
+    }
+
+    /** Right-clicks the block at p (opens a chest or shulker). Returns false if the rotation was rejected. */
+    private boolean interact(BlockPos p) {
+        if (rotate.get() && !RotationManager.get().requestRotation(
+            RotationManager.getRotationsToPosition(Vec3.atCenterOf(p)), ROTATION_PRIORITY)) return false;
+
+        mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND,
+            new BlockHitResult(Vec3.atCenterOf(p), Direction.UP, p, false));
+        mc.player.swing(InteractionHand.MAIN_HAND);
+        afterAction();
+        return true;
+    }
+
+    private Placement findPlacement(BlockPos pos) {
+        Vec3 eyes = mc.player.getEyePosition();
+        Placement best = null;
+        double bestDistance = Double.MAX_VALUE;
+
+        for (Direction d : Direction.values()) {
+            BlockPos neighbour = pos.relative(d);
+            BlockState state = mc.level.getBlockState(neighbour);
+            if (state.canBeReplaced() || isClickable(state)) continue;
+
+            Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            double distance = eyes.distanceToSqr(hit);
+
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = new Placement(neighbour, d.getOpposite(), hit);
+            }
+        }
+
+        return best;
+    }
+
+    private boolean isClickable(BlockState state) {
+        Block block = state.getBlock();
+        return block instanceof EntityBlock
+            || block instanceof CraftingTableBlock
+            || block instanceof AnvilBlock
+            || block instanceof DoorBlock
+            || block instanceof TrapDoorBlock
+            || block instanceof FenceGateBlock
+            || block instanceof ButtonBlock
+            || block instanceof LeverBlock;
     }
 }

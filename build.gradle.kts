@@ -20,15 +20,7 @@ repositories {
         name = "meteor-maven-snapshots"
         url = uri("https://maven.meteordev.org/snapshots")
     }
-
-	maven {
-	      name = "lavalink"
-	      url = uri("https://maven.lavalink.dev/releases")
-	  }
 }
-
-val shade: Configuration by configurations.creating
-configurations.implementation { extendsFrom(shade) }
 
 dependencies {
     // Fabric
@@ -37,13 +29,6 @@ dependencies {
 
     // Meteor
     implementation(libs.meteor.client)
-
-	//lava player
-	shade("dev.arbjerg:lavaplayer:2.2.4") {
-	    exclude(group = "org.slf4j")
-	    exclude(group = "commons-io")
-	    exclude(group = "commons-codec")
-	}
 
 }
 
@@ -108,8 +93,3 @@ tasks {
 }
 
 
-afterEvaluate {
-    shade.resolvedConfiguration.resolvedArtifacts.forEach {
-        dependencies.add("include", it.moduleVersion.id.toString())
-    }
-}

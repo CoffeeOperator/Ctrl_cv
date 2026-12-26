@@ -29,10 +29,10 @@
     "MultiPlayerGameModeMixin",
     "FireworkRocketEntityMixin",
     "SkyRendererMixin",
-    "ClientPacketListenerVelocityMixin",
     "VelocityPacketListenerMixin",
     "VelocityEntityMixin",
-    "VelocityPlayerMixin"
+    "VelocityPlayerMixin",
+    "ClientPacketListenerMixin"
   ],
   "injectors": {
     "defaultRequire": 1

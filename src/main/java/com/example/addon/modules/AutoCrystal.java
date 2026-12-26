@@ -3,6 +3,9 @@ package com.example.addon.modules;
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.HoldingManager;
+import com.example.addon.managers.MovementPredictionManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
@@ -53,6 +56,8 @@ import java.util.Map;
 public class AutoCrystal extends Module {
     public enum MineSync { Off, Priority, Only }
 
+    public enum CrystalHand { Auto, Main, Offhand }
+
     private enum Lethality { None, Pop, Kill }
 
     private record Eval(LivingEntity target, double damage, Lethality lethality, double bias) {
@@ -71,6 +76,7 @@ public class AutoCrystal extends Module {
     }
 
     private record Pick(BlockPos base, BlockHitResult hit, Eval eval) {}
+    private record ExpKey(int id, Vec3 center) {}
 
     private static final EquipmentSlot[] ARMOR = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
     private static final Direction[] SUPPORT = {Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
@@ -89,6 +95,14 @@ public class AutoCrystal extends Module {
         .name("max-targets").description("Closest players scored for every spot. Lower it if FPS drops.")
         .defaultValue(3).range(1, 6).sliderRange(1, 6).build());
 
+    private final Setting<Boolean> predict = sgGeneral.add(new BoolSetting.Builder()
+        .name("prediction").description("Scores crystals against where targets are predicted to be.")
+        .defaultValue(true).build());
+
+    private final Setting<Integer> predictTicks = sgGeneral.add(new IntSetting.Builder()
+        .name("prediction-ticks").description("Ticks ahead to predict. 0 = auto (based on your ping).")
+        .defaultValue(2).min(0).sliderMax(8).visible(predict::get).build());
+
     private final Setting<Boolean> pauseEating = sgGeneral.add(new BoolSetting.Builder()
         .name("pause-eating").description("Pauses while using an item.")
         .defaultValue(true).build());
@@ -104,6 +118,10 @@ public class AutoCrystal extends Module {
     private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
         .name("rotate").description("Rotates toward placements and crystals.")
         .defaultValue(false).build());
+
+    private final Setting<CrystalHand> crystalHand = sgGeneral.add(new EnumSetting.Builder<CrystalHand>()
+        .name("crystal-hand").description("Hand used to place and break crystals. Auto uses offhand if it holds a crystal, otherwise mainhand.")
+        .defaultValue(CrystalHand.Auto).build());
 
     private final Setting<Boolean> antiSuicide = sgGeneral.add(new BoolSetting.Builder()
         .name("anti-suicide").description("Never acts if the blast would kill you, unless it kills and you hold a totem.")
@@ -223,6 +241,7 @@ public class AutoCrystal extends Module {
         .defaultValue(false).build());
 
     private final Map<Integer, Integer> broken = new HashMap<>();
+    private final Map<ExpKey, Double> exposureCache = new HashMap<>();
     private final Map<BlockPos, Integer> ownPlaced = new HashMap<>();
     private final List<LivingEntity> targets = new ArrayList<>();
     private final List<Player> friends = new ArrayList<>();
@@ -235,6 +254,7 @@ public class AutoCrystal extends Module {
     private Player lastMineTarget;
     private int lastMineTick;
     private String why = "none";
+    private int predTicks;
 
     public AutoCrystal() {
         super(AddonTemplate.CATEGORY, "auto-crystal", "Places and breaks crystals with kill, pop and friend awareness, and fires the moment AutoMine breaks a surround block.");
@@ -247,6 +267,7 @@ public class AutoCrystal extends Module {
         targets.clear();
         friends.clear();
         instantQueue.clear();
+        exposureCache.clear();
         forcedTarget = null;
         forcedPos = renderPos = placingPos = null;
         lastMined = null;
@@ -282,6 +303,7 @@ public class AutoCrystal extends Module {
         if (mc.player == null || mc.level == null) return;
 
         ticks++;
+        exposureCache.clear();
         broken.values().removeIf(t -> ticks - t >= 3);
         ownPlaced.values().removeIf(t -> ticks - t > 40);
         if (placing && --placingTimer <= 0) placing = false;
@@ -405,6 +427,7 @@ public class AutoCrystal extends Module {
     private void refreshTargets() {
         targets.clear();
         friends.clear();
+        predTicks = predict.get() ? predictionTicks() : 0;
 
         List<Player> candidates = new ArrayList<>();
 
@@ -651,6 +674,15 @@ public class AutoCrystal extends Module {
         return false;
     }
 
+    // Hand used to swing when breaking a crystal, based on the crystal-hand setting.
+    private InteractionHand crystalSwingHand() {
+        return switch (crystalHand.get()) {
+            case Main -> InteractionHand.MAIN_HAND;
+            case Offhand -> InteractionHand.OFF_HAND;
+            case Auto -> mc.player.getOffhandItem().is(Items.END_CRYSTAL) ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        };
+    }
+
     private boolean attack(EndCrystal crystal) {
         if (!rotateTo(RotationManager.getRotationsToEntity(crystal))) return false;
 
@@ -658,19 +690,24 @@ public class AutoCrystal extends Module {
         lastBreak = ticks;
 
         mc.gameMode.attack(mc.player, crystal);
-        mc.player.swing(InteractionHand.MAIN_HAND);
+        mc.player.swing(crystalSwingHand());
 
         afterAction();
         return true;
     }
 
-    private Runnable useAction(Item item, BlockHitResult hit) {
+    private Runnable useAction(Item item, BlockHitResult hit, CrystalHand mode) {
         InteractionHand hand = InteractionHand.MAIN_HAND;
         int slot = -1;
 
-        if (mc.player.getOffhandItem().is(item)) {
+        boolean offhandHas = mc.player.getOffhandItem().is(item);
+
+        if (mode == CrystalHand.Offhand) {
+            if (!offhandHas) return null;
             hand = InteractionHand.OFF_HAND;
-        } else if (!mc.player.getMainHandItem().is(item)) {
+        } else if (mode == CrystalHand.Auto && offhandHas) {
+            hand = InteractionHand.OFF_HAND;
+        } else if (!HoldingManager.get().isHolding(item)) {
             FindItemResult found = InvUtils.findInHotbar(item);
             if (!found.found()) return null;
             slot = found.slot();
@@ -680,23 +717,29 @@ public class AutoCrystal extends Module {
         InteractionHand useHand = hand;
 
         return () -> {
-            int prev = mc.player.getInventory().getSelectedSlot();
-            if (swapSlot != -1) mc.player.connection.send(new ServerboundSetCarriedItemPacket(swapSlot));
-            mc.player.connection.send(new ServerboundUseItemOnPacket(useHand, hit, 0));
-            mc.player.connection.send(new ServerboundSwingPacket(useHand));
-            if (swapSlot != -1) mc.player.connection.send(new ServerboundSetCarriedItemPacket(prev));
+
+            Runnable sendPlace = () -> {
+                mc.player.connection.send(new ServerboundUseItemOnPacket(useHand, hit, 0));
+                mc.player.connection.send(new ServerboundSwingPacket(useHand));
+            };
+
+            if (swapSlot != -1) {
+                if (!SwapManager.get().runPacket(swapSlot, sendPlace)) return;
+            } else {
+                sendPlace.run();
+            }
         };
     }
 
     private boolean placeCrystal(BlockPos base, BlockHitResult supportHit) {
-        Runnable crystal = useAction(Items.END_CRYSTAL, new BlockHitResult(Vec3.atCenterOf(base).add(0, 0.5, 0), Direction.UP, base, false));
+        Runnable crystal = useAction(Items.END_CRYSTAL, new BlockHitResult(Vec3.atCenterOf(base).add(0, 0.5, 0), Direction.UP, base, false), crystalHand.get());
         if (crystal == null) return false;
 
         boolean sequential = supportHit != null && supportDelay.get() > 0;
         Runnable action = crystal;
 
         if (supportHit != null) {
-            Runnable obby = useAction(Items.OBSIDIAN, supportHit);
+            Runnable obby = useAction(Items.OBSIDIAN, supportHit, CrystalHand.Auto);
             if (obby == null) return false;
             action = sequential ? obby : () -> {
                 obby.run();
@@ -775,10 +818,11 @@ public class AutoCrystal extends Module {
     }
 
     private double damage(LivingEntity e, Vec3 center) {
-        double dist = Math.sqrt(e.distanceToSqr(center)) / 12.0;
+        AABB bb = boundsOf(e);
+        double dist = new Vec3((bb.minX + bb.maxX) / 2.0, bb.minY, (bb.minZ + bb.maxZ) / 2.0).distanceTo(center) / 12.0;
         if (dist > 1.0) return 0;
 
-        double impact = (1.0 - dist) * exposure(e, center);
+        double impact = (1.0 - dist) * exposure(e, bb, center);
         double dmg = (impact * impact + impact) / 2.0 * 84.0 + 1.0;
 
         Difficulty difficulty = mc.level.getDifficulty();
@@ -791,8 +835,11 @@ public class AutoCrystal extends Module {
         return dmg * (1.0 - Mth.clamp(Math.max(armor / 5.0, armor - dmg / (2.0 + toughness / 4.0)), 0, 20) / 25.0);
     }
 
-    private double exposure(LivingEntity e, Vec3 center) {
-        AABB bb = e.getBoundingBox();
+    private double exposure(LivingEntity e, AABB bb, Vec3 center) {
+        return exposureCache.computeIfAbsent(new ExpKey(e.getId(), center), k -> rayExposure(e, bb, center));
+    }
+
+    private double rayExposure(LivingEntity e, AABB bb, Vec3 center) {
         int seen = 0, total = 0;
 
         for (int i = 0; i < 3; i++) {
@@ -811,6 +858,21 @@ public class AutoCrystal extends Module {
         }
 
         return (double) seen / total;
+    }
+
+    private int predictionTicks() {
+        int t = predictTicks.get();
+        if (t > 0) return t;
+
+        var info = mc.getConnection() != null ? mc.getConnection().getPlayerInfo(mc.player.getUUID()) : null;
+        return Mth.clamp(info != null ? info.getLatency() / 50 : 0, 0, 8);
+    }
+
+    private AABB boundsOf(LivingEntity e) {
+        if (predTicks > 0 && e instanceof Player p && p != mc.player) {
+            return MovementPredictionManager.get().getPredictedBoundingBox(p, predTicks - 1);
+        }
+        return e.getBoundingBox();
     }
 
     @EventHandler

@@ -3,6 +3,9 @@ package com.example.addon.modules;
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.HoldingManager;
+import com.example.addon.managers.MovementPredictionManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
@@ -186,6 +189,14 @@ public class AutoMine extends Module {
     private final Setting<Boolean> inCrawl = sgTargets.add(new BoolSetting.Builder()
         .name("in-crawl").description("Also mines above crawling targets.")
         .defaultValue(false).visible(head::get).build());
+
+    private final Setting<Boolean> predict = sgTargets.add(new BoolSetting.Builder()
+        .name("prediction").description("Uses the target's predicted position for feet, head and crystal spots.")
+        .defaultValue(false).build());
+
+    private final Setting<Integer> predictTicks = sgTargets.add(new IntSetting.Builder()
+        .name("prediction-ticks").description("Ticks ahead to predict. 0 = auto (based on your ping).")
+        .defaultValue(2).min(0).sliderMax(8).visible(predict::get).build());
 
     private final Setting<Boolean> trapOverride = sgTargets.add(new BoolSetting.Builder()
         .name("trap-override").description("Mines the head block before the feet blocks.")
@@ -520,14 +531,14 @@ public class AutoMine extends Module {
         boolean offhand = item.isOffhand();
         InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
 
-        if (!offhand) InvUtils.swap(item.slot(), true);
+        if (!SwapManager.get().begin(item, SwapManager.Mode.Silent)) return;
 
         mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
             placement.hit(), placement.face(), placement.neighbour(), false
         ));
         mc.player.swing(hand);
 
-        if (!offhand) InvUtils.swapBack();
+        SwapManager.get().end();
 
         afterAction();
     }
@@ -757,7 +768,7 @@ public class AutoMine extends Module {
     }
 
     private void feet(Candidates c, Player t) {
-        Set<BlockPos> cells = cellsOf(t);
+        Set<BlockPos> cells = predictedCells(t);
         BlockPos city = EntityUtils.getCityBlock(t);
         List<BlockPos> list = new ArrayList<>();
         Vec3 eye = mc.player.getEyePosition();
@@ -789,7 +800,7 @@ public class AutoMine extends Module {
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
 
-        for (BlockPos cell : cellsOf(t)) {
+        for (BlockPos cell : predictedCells(t)) {
             BlockPos pos = cell.above(h);
             if (!canMine(pos) || ignored(state(pos))) continue;
 
@@ -1038,7 +1049,7 @@ public class AutoMine extends Module {
     }
 
     private BlockPos sideCrystalSpot(BlockPos mined, Player t) {
-        Set<BlockPos> cells = cellsOf(t);
+        Set<BlockPos> cells = predictedCells(t);
         Vec3 tc = t.position();
         BlockPos best = null;
         double bestDist = -1;
@@ -1099,14 +1110,8 @@ public class AutoMine extends Module {
         FindItemResult fir = InvUtils.findInHotbar(Items.END_CRYSTAL);
         if (!off && !fir.found()) return false;
 
-        int selected = mc.player.getInventory().getSelectedSlot();
-        boolean swap = !off && fir.slot() != selected;
 
-        if (swap) mc.player.connection.send(new ServerboundSetCarriedItemPacket(fir.slot()));
-        mc.player.connection.send(new ServerboundUseItemOnPacket(
-            off ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND,
-            new BlockHitResult(new Vec3(at.getX() + 0.5, at.getY(), at.getZ() + 0.5), Direction.UP, base, false), 0));
-        if (swap) mc.player.connection.send(new ServerboundSetCarriedItemPacket(selected));
+        if (!SwapManager.get().begin(fir, SwapManager.Mode.Packet)) return false;
 
         crystalBase = base;
         crystalGate = gate;
@@ -1176,6 +1181,10 @@ public class AutoMine extends Module {
 
         int originalSlot = mc.player.getInventory().getSelectedSlot();
         mc.player.connection.send(new ServerboundSetCarriedItemPacket(shulkerSlot));
+        if (HoldingManager.get().getSlot() != shulkerSlot) {
+            mc.player.connection.send(new ServerboundSetCarriedItemPacket(originalSlot));
+            return;
+        }
         mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, placeHit, 0));
         mc.player.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, openHit, 1));
         mc.player.connection.send(new ServerboundSetCarriedItemPacket(originalSlot));
@@ -1260,6 +1269,30 @@ public class AutoMine extends Module {
         release();
         target = null;
     }
+
+    private Set<BlockPos> predictedCells(Player p) {
+        if (!predict.get() || p == mc.player) return cellsOf(p);
+
+        int t = predictTicks.get();
+        if (t <= 0) {
+            var info = mc.getConnection() != null ? mc.getConnection().getPlayerInfo(mc.player.getUUID()) : null;
+            t = Mth.clamp(info != null ? info.getLatency() / 50 : 0, 0, 8);
+        }
+        if (t <= 0) return cellsOf(p);
+
+        AABB bb = MovementPredictionManager.get().getPredictedBoundingBox(p, t - 1);
+        int y = Mth.floor(p.getBoundingBox().minY + 1e-7);
+        Set<BlockPos> out = new LinkedHashSet<>();
+
+        for (int x = Mth.floor(bb.minX + 1e-7); x <= Mth.floor(bb.maxX - 1e-7); x++) {
+            for (int z = Mth.floor(bb.minZ + 1e-7); z <= Mth.floor(bb.maxZ - 1e-7); z++) {
+                out.add(new BlockPos(x, y, z));
+            }
+        }
+
+        return out;
+    }
+
 
     @EventHandler
     private void onRender3D(Render3DEvent event) {

@@ -3,6 +3,7 @@ package com.example.addon.modules;
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
 import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
@@ -88,6 +89,9 @@ public class FeetPlace extends Module {
     private final Setting<Integer> blocksPerTick = sgGeneral.add(new IntSetting.Builder().name("blocks-per-tick").defaultValue(4).min(1).sliderMax(8).build());
     private final Setting<Integer> placeDelay = sgGeneral.add(new IntSetting.Builder().name("place-delay").defaultValue(0).min(0).sliderMax(10).build());
     private final Setting<Double> shiftDelay = sgGeneral.add(new DoubleSetting.Builder().name("shift-delay").description("Ticks before a position is retried.").defaultValue(1.0).min(0).sliderMax(5).build());
+    // CHANGED: new setting. Normal = swap and stay on the block. Silent = swap in once per tick, place everything, swap back once.
+    private final Setting<SwapManager.Mode> swapMode = sgGeneral.add(new EnumSetting.Builder<SwapManager.Mode>().name("swap-mode").description("Normal stays on the block after swapping. Silent swaps in once per tick, places everything, then swaps back once.").defaultValue(SwapManager.Mode.Silent).build());
+    private final Setting<Boolean> swapBack = sgGeneral.add(new BoolSetting.Builder().name("swap-back").description("Normal mode: reselects your previous slot after placing.").defaultValue(true).visible(() -> swapMode.get() == SwapManager.Mode.Normal).build());
     private final Setting<Integer> swapSlot = sgGeneral.add(new IntSetting.Builder().name("swap-slot").description("Hotbar slot (1-9) for blocks pulled from the inventory.").defaultValue(9).min(1).max(9).build());
     private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder().name("debug").description("When the server corrects your position, prints what the module did in the last ticks.").defaultValue(false).build());
 
@@ -152,6 +156,7 @@ public class FeetPlace extends Module {
 
     @Override
     public void onActivate() {
+        SwapManager.get().end(); // CHANGED: make sure no swap is left pending from a previous run
         ticks = delayTimer = lagbackUntil = faceUntil = 0;
         centered = sequentialDone = false;
         placedThisTick = rotated = pauseUntil = 0;
@@ -180,6 +185,7 @@ public class FeetPlace extends Module {
     @Override
     public void onDeactivate() {
         actPending = reactPending = false;
+        SwapManager.get().end(); // CHANGED: never leave a silent swap pending
     }
 
     @EventHandler
@@ -403,7 +409,7 @@ public class FeetPlace extends Module {
         double dist = Math.sqrt(dx * dx + dz * dz);
         if (dist < 0.01) return true;
 
-        double step = Math.min(dist, 0.3);
+        double step = Math.min(dist, 0.2);
         mc.player.setPos(mc.player.getX() + dx / dist * step, mc.player.getY(), mc.player.getZ() + dz / dist * step);
         mc.player.setDeltaMovement(0, mc.player.getDeltaMovement().y, 0);
 
@@ -512,47 +518,60 @@ public class FeetPlace extends Module {
 
         int placed = 0;
         int sweepSkipped = 0;
+        int previousSlot = mc.player.getInventory().getSelectedSlot();
 
-        for (BlockPos pos : order) {
-            if (placed >= budget || !canRotateAgain()) break;
+        // CHANGED: the swap happens lazily on the first real placement (placeBlock calls begin()),
+        // and is restored exactly once here, no matter how many blocks were placed this cycle.
+        try {
+            for (BlockPos pos : order) {
+                if (placed >= budget || !canRotateAgain()) break;
 
-            Long previous = lastAttempt.get(pos);
-            if (previous != null && now - previous < gap) continue;
-            if (!mc.level.getBlockState(pos).canBeReplaced()) {
-                int[] record = attempts.get(pos);
-                if (record != null && ticks - record[1] >= CONFIRM_TICKS) attempts.remove(pos);
-                continue;
-            }
-
-            if (blockedByEntity(pos) || !handleCrystals(pos)) continue;
-            if (!canRotateAgain()) break;
-
-            BlockPos place = pos;
-            if (!airplace.get() && !hasSupport(pos)) {
-                place = findSupport(pos);
-                if (place == null) continue;
-            }
-
-            if (sweep.intersects(new AABB(place))) {
-                sweepSkipped++;
-                continue;
-            }
-            if (!reachable(place)) continue;
-
-            if (placeBlock(place, blocks)) {
-                lastAttempt.put(place, now);
-                placed++;
-                lastPlaceTick = ticks;
-
-                int[] record = attempts.computeIfAbsent(pos, key -> new int[2]);
-                record[0]++;
-                record[1] = ticks;
-                log((rotate.get() ? "place(rot) " : "place ") + pos.toShortString() + (place.equals(pos) ? "" : " via support " + place.toShortString()) + " try " + record[0] + " speed " + String.format("%.3f", Math.sqrt(velocity.horizontalDistanceSqr())));
-
-                if (record[0] >= maxAttempts.get()) {
-                    cooldowns.put(pos, ticks + failCooldown.get());
-                    attempts.remove(pos);
+                if (!mc.level.getBlockState(pos).canBeReplaced()) {
+                    int[] record = attempts.get(pos);
+                    if (record != null && ticks - record[1] >= CONFIRM_TICKS) attempts.remove(pos);
+                    continue;
                 }
+
+                if (blockedByEntity(pos) || !handleCrystals(pos)) continue;
+                if (!canRotateAgain()) break;
+
+                BlockPos place = pos;
+                if (!airplace.get() && !hasSupport(pos)) {
+                    place = findSupport(pos);
+                    if (place == null || blockedByEntity(place) || !handleCrystals(place)) continue;
+                    if (!canRotateAgain()) break;
+                }
+
+                Long previous = lastAttempt.get(place);
+                if (previous != null && now - previous < gap) continue;
+
+                if (sweep.intersects(new AABB(place))) {
+                    sweepSkipped++;
+                    continue;
+                }
+                if (!reachable(place)) continue;
+
+                if (placeBlock(place, blocks)) {
+                    lastAttempt.put(place, now);
+                    placed++;
+                    lastPlaceTick = ticks;
+
+                    int[] record = attempts.computeIfAbsent(pos, key -> new int[2]);
+                    record[0]++;
+                    record[1] = ticks;
+                    log((rotate.get() ? "place(rot) " : "place ") + pos.toShortString() + (place.equals(pos) ? "" : " via support " + place.toShortString()) + " try " + record[0] + " speed " + String.format("%.3f", Math.sqrt(velocity.horizontalDistanceSqr())));
+
+                    if (record[0] >= maxAttempts.get()) {
+                        cooldowns.put(pos, ticks + failCooldown.get());
+                        attempts.remove(pos);
+                    }
+                }
+            }
+        } finally {
+            if (SwapManager.get().isActive()) log("silent swap: 1 swap in, 1 swap back for " + placed + " place(s)");
+            SwapManager.get().end();
+            if (swapMode.get() == SwapManager.Mode.Normal && swapBack.get() && mc.player.getInventory().getSelectedSlot() != previousSlot) {
+                SwapManager.get().swap(previousSlot, false);
             }
         }
 
@@ -571,18 +590,18 @@ public class FeetPlace extends Module {
             rotated++;
         }
 
-        boolean offhand = item.isOffhand();
-        InteractionHand hand = offhand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+        // CHANGED: SwapManager does the swap (once per fill, not once per block).
+        // It returns false if the item couldn't be brought into use; then we must not place.
+        if (!SwapManager.get().begin(item, swapMode.get())) return false;
 
-        if (!offhand) InvUtils.swap(item.slot(), true);
+        InteractionHand hand = item.isOffhand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
 
         mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(
             placement.hit(), placement.face(), placement.neighbour(), false
         ));
         mc.player.swing(hand);
 
-        if (!offhand) InvUtils.swapBack();
-
+        // Flush while the item is still swapped in; the swap back happens at the end of fill().
         afterAction();
         return true;
     }
@@ -591,6 +610,7 @@ public class FeetPlace extends Module {
         Vec3 eyes = mc.player.getEyePosition();
         Placement best = null;
         double bestDistance = Double.MAX_VALUE;
+        double range = mc.player.blockInteractionRange() - 0.1;
 
         for (Direction d : Direction.values()) {
             BlockPos neighbour = pos.relative(d);
@@ -599,6 +619,8 @@ public class FeetPlace extends Module {
 
             Vec3 hit = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
             double distance = eyes.distanceToSqr(hit);
+            double side = (eyes.x - hit.x) * d.getStepX() + (eyes.y - hit.y) * d.getStepY() + (eyes.z - hit.z) * d.getStepZ();
+            if (reachCheck.get() && (distance > range * range || side >= 0)) continue;
 
             if (distance < bestDistance) {
                 bestDistance = distance;

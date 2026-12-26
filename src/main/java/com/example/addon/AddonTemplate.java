@@ -7,7 +7,6 @@ import com.example.addon.managers.RotationManager;
 import com.example.addon.modules.AntiCheat;
 import com.example.addon.commands.CfgCommand;
 import com.example.addon.hud.HudExample;
-import com.example.addon.hud.SoundCloudHud;
 import com.example.addon.modules.*;
 import com.mojang.logging.LogUtils;
 import meteordevelopment.meteorclient.addons.GithubRepo;
@@ -62,14 +61,14 @@ public class AddonTemplate extends MeteorAddon {
         Modules.get().add(new AutoElytra());
         Modules.get().add(new AutoWaspPlus());
         Modules.get().add(new BetterAmbience());
-        //Modules.get().add(new HeldItemESP());
+        //Modules.get().add(new HeldItemESP()); *Replaced by better chams :}
         Modules.get().add(new Skybox());
         Modules.get().add(new KillEffects());
         Modules.get().add(new SmarterStepPlus());
         Modules.get().add(new AutoPotPlus());
         Modules.get().add(new AuraPlus());
         Modules.get().add(new AutoExpPlus());
-        Modules.get().add(new SoundCloudPlayer());
+        // rip :{ Modules.get().add(new SoundCloudPlayer());
         Modules.get().add(new FastStash());
         Modules.get().add(new BetterChams());
         Modules.get().add(new ChorusPlus());
@@ -99,7 +98,7 @@ public class AddonTemplate extends MeteorAddon {
 
         // HUD
         Hud.get().register(HudExample.INFO);
-        Hud.get().register(SoundCloudHud.INFO);
+      //  Hud.get().register(SoundCloudHud.INFO);
     }
 
     @Override

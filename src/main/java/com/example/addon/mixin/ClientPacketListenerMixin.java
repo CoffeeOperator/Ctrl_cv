@@ -14,33 +14,29 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ClientPacketListener.class)
-public abstract class ClientPacketListenerVelocityMixin {
+public class ClientPacketListenerMixin {
     @Unique
-    private Vec3 addon$motionBeforeExplosion;
+    private Vec3 addon$before;
 
     @Inject(method = "handleSetEntityMotion", at = @At("HEAD"), cancellable = true)
-    private void addon$onSetEntityMotion(ClientboundSetEntityMotionPacket packet, CallbackInfo ci) {
-        // The packet handler runs once on the network thread and again on the main thread; only act on the main one.
+    private void addon$knockback(ClientboundSetEntityMotionPacket packet, CallbackInfo ci) {
         if (!Minecraft.getInstance().isSameThread()) return;
         VelocityModule velocity = Modules.get().get(VelocityModule.class);
         if (velocity != null && velocity.onEntityMotion(packet)) ci.cancel();
     }
 
     @Inject(method = "handleExplosion", at = @At("HEAD"))
-    private void addon$beforeExplosion(ClientboundExplodePacket packet, CallbackInfo ci) {
+    private void addon$explosionHead(ClientboundExplodePacket packet, CallbackInfo ci) {
         Minecraft mc = Minecraft.getInstance();
-        addon$motionBeforeExplosion = (mc.isSameThread() && mc.player != null) ? mc.player.getDeltaMovement() : null;
+        if (mc.isSameThread() && mc.player != null) addon$before = mc.player.getDeltaMovement();
     }
 
-    @Inject(method = "handleExplosion", at = @At("RETURN"))
-    private void addon$afterExplosion(ClientboundExplodePacket packet, CallbackInfo ci) {
+    @Inject(method = "handleExplosion", at = @At("TAIL"))
+    private void addon$explosionTail(ClientboundExplodePacket packet, CallbackInfo ci) {
         Minecraft mc = Minecraft.getInstance();
-        Vec3 before = addon$motionBeforeExplosion;
-        addon$motionBeforeExplosion = null;
-        if (before == null || mc.player == null) return;
-
         VelocityModule velocity = Modules.get().get(VelocityModule.class);
-        if (velocity == null) return;
-        mc.player.setDeltaMovement(velocity.modifyExplosionMotion(before, mc.player.getDeltaMovement()));
+        if (addon$before != null && mc.player != null && velocity != null)
+            mc.player.setDeltaMovement(velocity.modifyExplosionMotion(addon$before, mc.player.getDeltaMovement()));
+        addon$before = null;
     }
 }

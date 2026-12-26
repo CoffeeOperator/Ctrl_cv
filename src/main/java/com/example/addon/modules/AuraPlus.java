@@ -3,6 +3,7 @@ package com.example.addon.modules;
 import com.example.addon.AddonTemplate;
 import com.example.addon.events.RotationRequestEvent;
 import com.example.addon.managers.RotationManager;
+import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.pathing.PathManagers;
@@ -18,6 +19,7 @@ import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.orbit.EventPriority;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action;
 import net.minecraft.tags.ItemTags;
@@ -91,6 +93,7 @@ public class AuraPlus extends Module {
     private FindItemResult slot;
     private boolean macing, paused, actPending;
     private int cooldownTicks;
+    private float serverYaw, serverPitch;
 
     public AuraPlus() {
         super(AddonTemplate.CATEGORY, "aura-plus", "Attacks entities nearby.");
@@ -108,6 +111,10 @@ public class AuraPlus extends Module {
     public void onActivate() {
         actPending = false;
         cooldownTicks = 0;
+        if (mc.player != null) {
+            serverYaw = mc.player.getYRot();
+            serverPitch = mc.player.getXRot();
+        }
     }
 
     @Override
@@ -121,6 +128,14 @@ public class AuraPlus extends Module {
     @Override
     public String getInfoString() {
         return target instanceof Player p ? p.getName().getString() : null;
+    }
+
+    @EventHandler
+    private void onPacketSent(PacketEvent.Sent event) {
+        if (event.packet instanceof ServerboundMovePlayerPacket p && p.hasRotation()) {
+            serverYaw = p.getYRot(serverYaw);
+            serverPitch = p.getXRot(serverPitch);
+        }
     }
 
     @EventHandler
@@ -163,7 +178,7 @@ public class AuraPlus extends Module {
             mc.player.setXRot(angles[1]);
         }
 
-        if (strict.get() && !aims(target, angles)) return;
+        if (strict.get() && !aims(target)) return;
         attack();
     }
 
@@ -208,12 +223,13 @@ public class AuraPlus extends Module {
         return (int) Math.ceil(20 / speed * 20 / tps * delay.get());
     }
 
-    private boolean aims(Entity e, float[] a) {
+    private boolean aims(Entity e) {
         Vec3 eye = mc.player.getEyePosition();
-        double reach = (mc.player.hasLineOfSight(e) ? range.get() : wallRange.get()) + 0.1;
-        Vec3 end = eye.add(Vec3.directionFromRotation(a[1], a[0]).scale(reach));
-        AABB bb = e.getBoundingBox().inflate(e.getPickRadius() + 0.01);
-        return bb.contains(eye) || bb.clip(eye, end).isPresent();
+        AABB bb = e.getBoundingBox();
+        if (bb.contains(eye)) return true;
+        double reach = mc.player.hasLineOfSight(e) ? range.get() : wallRange.get();
+        Vec3 end = eye.add(Vec3.directionFromRotation(serverPitch, serverYaw).scale(reach));
+        return bb.clip(eye, end).isPresent();
     }
 
     private void attack() {
@@ -249,8 +265,15 @@ public class AuraPlus extends Module {
         Vec3 eye = mc.player.getEyePosition();
         AABB bb = e.getBoundingBox();
         Vec3 aim = bb.contains(eye) ? bb.getCenter() : new Vec3(
-            Mth.clamp(eye.x, bb.minX, bb.maxX), Mth.clamp(eye.y, bb.minY, bb.maxY), Mth.clamp(eye.z, bb.minZ, bb.maxZ));
+            inset(eye.x, bb.minX, bb.maxX), Mth.clamp(eye.y, bb.minY, bb.maxY), inset(eye.z, bb.minZ, bb.maxZ));
         return RotationManager.getRotationsToPosition(aim);
+    }
+
+    private double inset(double value, double min, double max) {
+        double v = Mth.clamp(value, min, max);
+        if (v - min < 1.0E-9) return Math.min(min + 0.0625, max - 1.0E-9);
+        if (max - v < 1.0E-9) return Math.max(max - 0.0625, min + 1.0E-9);
+        return v;
     }
 
     private FindItemResult findSlot() {

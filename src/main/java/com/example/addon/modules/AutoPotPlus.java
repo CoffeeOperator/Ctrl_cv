@@ -1,14 +1,16 @@
 package com.example.addon.modules;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.events.RotationRequestEvent;
+import com.example.addon.managers.RotationManager;
+import com.example.addon.managers.SwapManager;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.settings.*;
-import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.utils.misc.Keybind;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
@@ -16,10 +18,12 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
-import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.alchemy.PotionContents;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import static meteordevelopment.orbit.EventPriority.HIGHEST;
 
@@ -32,13 +36,16 @@ public class AutoPotPlus extends Module {
 
     public enum Prefer { Splash, Drink }
     public enum HandMode { Mainhand, Offhand }
+    private enum State { IDLE, DRINK, DROP }
+
+    private static final int ROTATION_PRIORITY = 50;
+    private static final int MAX_THROW_TRIES = 5;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
-    private final SettingGroup sgPotions = settings.createGroup("Potions");
 
     private final Setting<Prefer> prefer = sgGeneral.add(new EnumSetting.Builder<Prefer>()
-        .name("prefer").description("Preferred potion form. Falls back to the other if missing.")
-        .defaultValue(Prefer.Splash).build());
+        .name("prefer").description("Which form to use first when you have both. Falls back to the other.")
+        .defaultValue(Prefer.Drink).build());
 
     private final Setting<HandMode> hand = sgGeneral.add(new EnumSetting.Builder<HandMode>()
         .name("hand").description("Mainhand swaps hotbar slot. Offhand lets AutoTotPlus refill the totem after.")
@@ -48,88 +55,193 @@ public class AutoPotPlus extends Module {
         .name("delay").description("Ticks between potion uses.")
         .defaultValue(4).min(0).sliderMax(20).build());
 
+    // CHANGED: new setting, since throwing now goes through the RotationManager
     private final Setting<Boolean> rotate = sgGeneral.add(new BoolSetting.Builder()
-        .name("rotate").description("Rotate to throw splash potions.")
+        .name("rotate").description("Look straight down when throwing splash potions, through the RotationManager.")
+        .defaultValue(true).build());
+
+    private final Setting<Boolean> dropBottle = sgGeneral.add(new BoolSetting.Builder()
+        .name("drop-bottle").description("Drop the empty glass bottle after drinking a potion.")
         .defaultValue(true).build());
 
     private final Setting<Double> safeHealth = sgGeneral.add(new DoubleSetting.Builder()
-        .name("safe-health").description("Skip buff potions at or below this health.")
+        .name("safe-health").description("Auto mode skips buff potions at or below this health.")
         .defaultValue(8).range(0, 36).sliderRange(0, 36).build());
 
-    private final Setting<Boolean> healing = sgPotions.add(new BoolSetting.Builder().name("healing").defaultValue(true).build());
-    private final Setting<Double> healHealth = sgPotions.add(new DoubleSetting.Builder()
-        .name("heal-health").description("Use healing at or below this health.")
-        .defaultValue(10).range(0, 36).sliderRange(0, 36).visible(healing::get).build());
-    private final Setting<Boolean> strength = sgPotions.add(new BoolSetting.Builder().name("strength").defaultValue(true).build());
-    private final Setting<Boolean> speed = sgPotions.add(new BoolSetting.Builder().name("speed").defaultValue(true).build());
-    private final Setting<Boolean> weaving = sgPotions.add(new BoolSetting.Builder().name("weaving").description("Web potion thrown at nearby enemies.").defaultValue(false).build());
-    private final Setting<Double> webRange = sgPotions.add(new DoubleSetting.Builder()
-        .name("web-range").defaultValue(6).range(1, 12).sliderRange(1, 12).visible(weaving::get).build());
+    private final Setting<Double> healHealth = sgGeneral.add(new DoubleSetting.Builder()
+        .name("heal-health").description("Auto healing triggers at or below this health.")
+        .defaultValue(10).range(0, 36).sliderRange(0, 36).build());
 
-    private int cd, webCd, dTicks;
-    private boolean drinking, dSwap;
-    private Player target;
+    private final Setting<Double> refreshSeconds = sgGeneral.add(new DoubleSetting.Builder()
+        .name("refresh-seconds").description("Auto buffs re-drink when this many seconds or less are left. 0 = when it runs out.")
+        .defaultValue(0).min(0).sliderMax(30).build());
+
+    private final List<Pot> pots = new ArrayList<>();
+
+    private State state = State.IDLE;
+    private PotionType pending;
+    private int cd, dTicks, wait, dSlot;
+    private boolean dSwap, pendingWarn;
+
+    // A splash throw waiting for the RotationManager (looks down first, then throws)
+    private FindItemResult throwItem;
+    private int throwTries;
+
+    private class Pot {
+        final PotionType type;
+        final Setting<Keybind> bind;
+        final Setting<Boolean> auto; // null for potions without auto mode
+        boolean wasDown;
+
+        Pot(PotionType type) {
+            this.type = type;
+            String n = type.name().toLowerCase();
+            SettingGroup g = settings.createGroup(type.name());
+
+            bind = g.add(new KeybindSetting.Builder()
+                .name(n + "-bind").description("Press to use a " + n + " potion now.")
+                .defaultValue(Keybind.none()).build());
+
+            if (type == PotionType.Weaving) auto = null;
+            else auto = g.add(new BoolSetting.Builder()
+                .name(n + "-auto")
+                .description(type == PotionType.Healing ? "Auto use at or below heal-health." : "Auto drink when the effect runs out.")
+                .defaultValue(false).build());
+        }
+    }
 
     public AutoPotPlus() {
-        super(AddonTemplate.CATEGORY, "auto-pot-plus", "Throws or drinks speed, strength, healing and weaving potions.");
+        super(AddonTemplate.CATEGORY, "auto-pot-plus", "Bind per potion, drinks then drops the bottle or throws splash at your feet. Optional auto drink.");
+        for (PotionType t : PotionType.values()) pots.add(new Pot(t));
     }
 
     @Override
     public void onActivate() {
-        cd = webCd = 0;
-        drinking = false;
+        reset();
     }
 
     @Override
     public void onDeactivate() {
-        if (drinking) finishDrink();
+        if (mc.options != null) mc.options.keyUse.setDown(false);
+        if (dSwap) SwapManager.get().swapBack(); // CHANGED: through SwapManager so the HoldingManager stays in sync
+        reset();
     }
+
+    private void reset() {
+        state = State.IDLE;
+        pending = null;
+        cd = dTicks = wait = 0;
+        dSlot = -1;
+        dSwap = false;
+        throwItem = null;
+        throwTries = 0;
+        for (Pot p : pots) p.wasDown = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Planning (every tick): binds, auto triggers, and the drink / drop state machine
+    // ------------------------------------------------------------------
 
     @EventHandler(priority = HIGHEST + 500)
     private void onTick(TickEvent.Pre event) {
         if (mc.player == null || mc.level == null) return;
-        if (webCd > 0) webCd--;
 
-        if (drinking) {
-            pauseTot(3);
-            mc.options.keyUse.setDown(true);
-            if ((++dTicks > 3 && !mc.player.isUsingItem()) || dTicks > 50) finishDrink();
-            return;
+        // Read binds (edge detect so holding the key only triggers once)
+        for (Pot p : pots) {
+            Keybind k = p.bind.get();
+            boolean down = mc.gui.screen() == null && k.isSet() && k.isPressed();
+            if (down && !p.wasDown) {
+                pending = p.type;
+                pendingWarn = true;
+            }
+            p.wasDown = down;
         }
-        if (cd > 0) { cd--; return; }
-        if (mc.player.isUsingItem() || mc.player.containerMenu != mc.player.inventoryMenu
-            || !mc.player.containerMenu.getCarried().isEmpty()) return;
 
-        for (PotionType t : PotionType.values()) {
-            if (enabled(t) && needed(t) && use(t)) { cd = delay.get(); return; }
+        switch (state) {
+            case DRINK -> tickDrink();
+            case DROP -> tickDrop();
+            case IDLE -> tickIdle();
         }
     }
 
-    private boolean enabled(PotionType t) {
-        return switch (t) {
-            case Healing -> healing.get();
-            case Strength -> strength.get();
-            case Speed -> speed.get();
-            case Weaving -> weaving.get();
-        };
+    // ------------------------------------------------------------------
+    // Acting: splash throws happen here so the RotationManager can order them
+    // ------------------------------------------------------------------
+
+    @EventHandler
+    private void onRotationRequest(RotationRequestEvent event) {
+        if (throwItem == null) return;
+
+        if (mc.player == null || mc.level == null || mc.gameMode == null) {
+            throwItem = null;
+            return;
+        }
+
+        if (rotate.get()) {
+            float[] down = {mc.player.getYRot(), 90f};
+            if (!RotationManager.get().requestRotation(down, ROTATION_PRIORITY)) {
+                // Rejected this tick: try again next tick, but don't retry forever
+                if (++throwTries > MAX_THROW_TRIES) throwItem = null;
+                return;
+            }
+        }
+
+        FindItemResult item = throwItem;
+        throwItem = null;
+        throwTries = 0;
+
+        boolean swapMain = !item.isOffhand() && hand.get() == HandMode.Mainhand && item.isHotbar();
+
+        if (swapMain) {
+            // Swap in, throw, swap back (one swap, flush while still holding the potion)
+            SwapManager.get().run(item, SwapManager.Mode.Silent, () -> throwPotion(InteractionHand.MAIN_HAND));
+            return;
+        }
+
+        if (!item.isOffhand()) InvUtils.move().from(item.slot()).toOffhand();
+        throwPotion(InteractionHand.OFF_HAND);
+    }
+
+    private void throwPotion(InteractionHand throwHand) {
+        mc.gameMode.useItem(mc.player, throwHand);
+        mc.player.swing(throwHand);
+
+        if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
+
+    private void tickIdle() {
+        if (cd > 0) { cd--; return; }
+        if (throwItem != null) return; // a throw is still waiting for the RotationManager
+        if (mc.player.isUsingItem() || mc.player.containerMenu != mc.player.inventoryMenu
+            || !mc.player.containerMenu.getCarried().isEmpty()) return;
+
+        // Manual bind first
+        if (pending != null) {
+            PotionType t = pending;
+            pending = null;
+            if (use(t)) cd = delay.get();
+            else if (pendingWarn) warning("No %s potion found.", t.name());
+            return;
+        }
+
+        // Then auto
+        for (Pot p : pots) {
+            if (p.auto == null || !p.auto.get() || !needed(p.type)) continue;
+            if (!use(p.type)) cd = 20; // none in inventory, don't search every tick
+            else cd = delay.get();
+            return;
+        }
     }
 
     private boolean needed(PotionType t) {
         double hp = mc.player.getHealth() + mc.player.getAbsorptionAmount();
-        switch (t) {
-            case Healing: return hp <= healHealth.get();
-            case Weaving:
-                if (webCd > 0 || mc.player.hasEffect(t.effect)) return false;
-                target = null;
-                double best = webRange.get();
-                for (Player p : mc.level.players()) {
-                    if (p == mc.player || Friends.get().isFriend(p)) continue;
-                    double d = p.distanceTo(mc.player);
-                    if (d <= best) { best = d; target = p; }
-                }
-                return target != null;
-            default: return hp > safeHealth.get() && !mc.player.hasEffect(t.effect);
-        }
+        if (t == PotionType.Healing) return hp <= healHealth.get();
+        if (hp <= safeHealth.get()) return false;
+
+        MobEffectInstance e = mc.player.getEffect(t.effect);
+        if (e == null) return true;
+        if (e.isInfiniteDuration()) return false;
+        return e.getDuration() <= refreshSeconds.get() * 20;
     }
 
     private boolean match(ItemStack s, PotionType t, boolean splash) {
@@ -141,59 +253,83 @@ public class AutoPotPlus extends Module {
     }
 
     private boolean use(PotionType t) {
-        boolean[] order = t == PotionType.Weaving ? new boolean[]{true}
-            : prefer.get() == Prefer.Splash ? new boolean[]{true, false} : new boolean[]{false, true};
+        boolean[] order = prefer.get() == Prefer.Splash ? new boolean[]{true, false} : new boolean[]{false, true};
 
         for (boolean splash : order) {
             FindItemResult r = InvUtils.find(s -> match(s, t, splash));
             if (!r.found()) continue;
 
+            int slot = r.slot();
+            boolean swapMain = !r.isOffhand() && hand.get() == HandMode.Mainhand && r.isHotbar();
+
+            if (splash) {
+                // CHANGED: the throw itself happens in onRotationRequest (look down, swap, throw, swap back)
+                if (swapMain) pauseTot(2);
+                throwItem = r;
+                throwTries = 0;
+                return true;
+            }
+
             InteractionHand h;
             boolean swapped = false;
-            if (r.isOffhand()) h = InteractionHand.OFF_HAND;
-            else if (hand.get() == HandMode.Mainhand && r.isHotbar()) {
-                pauseTot(splash ? 2 : 3);
-                InvUtils.swap(r.slot(), true);
+
+            if (r.isOffhand()) {
+                h = InteractionHand.OFF_HAND;
+            } else if (swapMain) {
+                pauseTot(3);
+                // Drinking takes several ticks, so this swap stays until endDrink() swaps back
+                if (!SwapManager.get().swap(slot, true)) return false;
                 h = InteractionHand.MAIN_HAND;
                 swapped = true;
             } else {
-                InvUtils.move().from(r.slot()).toOffhand();
+                InvUtils.move().from(slot).toOffhand();
                 h = InteractionHand.OFF_HAND;
             }
 
-            if (splash) {
-                final boolean sw = swapped;
-                final InteractionHand hh = h;
-                Runnable throwIt = () -> {
-                    mc.gameMode.useItem(mc.player, hh);
-                    mc.player.swing(hh);
-                    if (sw) InvUtils.swapBack();
-                };
-                if (t == PotionType.Weaving) webCd = 60;
-                if (rotate.get()) {
-                    float yaw = mc.player.getYRot(), pitch = 90;
-                    if (t == PotionType.Weaving && target != null) {
-                        yaw = (float) Rotations.getYaw(target.position());
-                        pitch = (float) Rotations.getPitch(target.position());
-                    }
-                    Rotations.rotate(yaw, pitch, 50, throwIt);
-                } else throwIt.run();
-            } else {
-                mc.gameMode.useItem(mc.player, h);
-                mc.options.keyUse.setDown(true);
-                drinking = true;
-                dSwap = swapped;
-                dTicks = 0;
-            }
+            mc.gameMode.useItem(mc.player, h);
+            mc.options.keyUse.setDown(true);
+            state = State.DRINK;
+            dTicks = 0;
+            dSwap = swapped;
+            dSlot = swapped ? slot : -1; // -1 means the bottle ends up in the offhand
             return true;
         }
         return false;
     }
 
-    private void finishDrink() {
-        mc.options.keyUse.setDown(false);
-        if (dSwap) InvUtils.swapBack();
-        drinking = false;
+    private void tickDrink() {
+        pauseTot(3);
+        mc.options.keyUse.setDown(true);
+        dTicks++;
+
+        if ((dTicks > 3 && !mc.player.isUsingItem()) || dTicks > 50) {
+            mc.options.keyUse.setDown(false);
+            if (dropBottle.get()) {
+                state = State.DROP;
+                wait = 0;
+            } else {
+                endDrink();
+            }
+        }
+    }
+
+    private void tickDrop() {
+        pauseTot(3);
+        ItemStack st = dSlot >= 0 ? mc.player.getInventory().getItem(dSlot) : mc.player.getOffhandItem();
+
+        if (st.is(Items.GLASS_BOTTLE)) {
+            if (dSlot >= 0) InvUtils.drop().slot(dSlot);
+            else InvUtils.drop().slotOffhand();
+            endDrink();
+        } else if (++wait > 10) {
+            endDrink(); // bottle never showed up (drink was interrupted), don't drop anything
+        }
+    }
+
+    private void endDrink() {
+        if (dSwap) SwapManager.get().swapBack(); // CHANGED: through SwapManager so the HoldingManager stays in sync
+        dSwap = false;
+        state = State.IDLE;
         cd = delay.get();
     }
 
