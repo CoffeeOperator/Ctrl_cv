@@ -716,19 +716,20 @@ public class AutoCrystal extends Module {
         InteractionHand useHand = hand;
 
         return () -> {
-            if (swapSlot == -1 && mc.player.getItemInHand(useHand).is(item)) {
+            Runnable use = () -> {
                 mc.gameMode.useItemOn(mc.player, useHand, hit);
                 mc.player.swing(useHand);
+            };
+
+            if (useHand == InteractionHand.OFF_HAND) {
+                use.run();
                 return;
             }
 
-            Runnable sendPlace = () -> {
-                mc.player.connection.send(new ServerboundUseItemOnPacket(useHand, hit, 0));
-                mc.player.connection.send(new ServerboundSwingPacket(useHand));
-            };
-
-            if (swapSlot != -1) SwapManager.get().runPacket(swapSlot, sendPlace);
-            else sendPlace.run();
+            FindItemResult found = InvUtils.findInHotbar(stack -> stack.is(item));
+            if (found.found() && !SwapManager.get().isActive()) {
+                SwapManager.get().run(found, SwapManager.Mode.Silent, use);
+            }
         };
     }
 
