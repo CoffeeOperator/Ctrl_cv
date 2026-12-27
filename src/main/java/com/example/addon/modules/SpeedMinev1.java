@@ -26,10 +26,17 @@ import meteordevelopment.meteorclient.utils.world.TickRate;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
+import net.minecraft.network.protocol.game.ServerboundInteractPacket;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
@@ -44,7 +51,9 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 
@@ -61,12 +70,18 @@ public class SpeedMinev1 extends Module {
 
     public enum HoldMode {Off, Tick}
 
+    public enum GrimMode {Off, Grim, OldGrim}
+
+    public enum PauseHand {MainHand, OffHand, Both}
+
     private static final int LOCK_TICKS = 160;
     private static final int MAX_ATTEMPTS = 5;
     private static final int ROTATION_PRIORITY = 150;
     /** Ticks a silent tool hold may live without a Stop going out before it is released. */
     private static final int HOLD_TIMEOUT = 3;
     private static final int[][] STOPS = {{150, 0, 0}, {215, 90, 0}, {0, 155, 40}};
+    /** This file's existing OldGrim offset - kept as-is, not changed to match other codebases. */
+    private static final int OLD_GRIM_Y_OFFSET = 1420;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgSwap = settings.createGroup("Swap");
@@ -136,10 +151,10 @@ public class SpeedMinev1 extends Module {
         .build()
     );
 
-    private final Setting<Boolean> grim = sgGeneral.add(new BoolSetting.Builder()
-        .name("grim")
-        .description("Sends an extra Start packet far above the target after each Start (Grim-style servers only).")
-        .defaultValue(false)
+    private final Setting<GrimMode> grimMode = sgGeneral.add(new EnumSetting.Builder<GrimMode>()
+        .name("grim-mode")
+        .description("Grim: sends Stop before every Start. OldGrim: an extra Start far above the block after each Start (Grim-style servers only).")
+        .defaultValue(GrimMode.Off)
         .build()
     );
 
@@ -263,10 +278,34 @@ public class SpeedMinev1 extends Module {
         .build()
     );
 
+    private final Setting<Boolean> debug = sgGeneral.add(new BoolSetting.Builder()
+        .name("debug")
+        .description("Logs mining behaviour to chat.")
+        .defaultValue(false)
+        .build()
+    );
+
     private final Setting<SwapMode> swapMode = sgSwap.add(new EnumSetting.Builder<SwapMode>()
         .name("swap-mode")
         .description("How the best tool is selected for Stop.")
         .defaultValue(SwapMode.Silent)
+        .build()
+    );
+
+    private final Setting<Boolean> packetHold = sgSwap.add(new BoolSetting.Builder()
+        .name("packet-hold")
+        .description("Multitask: server keeps holding the mining tool while you use other items (e.g. offhand eating) without changing your visible slot. Overrides swap-mode's own swapping.")
+        .defaultValue(false)
+        .build()
+    );
+
+    private final Setting<Integer> packetHoldDelay = sgSwap.add(new IntSetting.Builder()
+        .name("packet-hold-delay")
+        .description("Diagnostic: ticks to wait after Start before engaging packet-hold's phantom slot swap. If strict servers correct your position right as blocks start mining, try raising this to 1-2.")
+        .defaultValue(0)
+        .min(0)
+        .sliderMax(5)
+        .visible(packetHold::get)
         .build()
     );
 
@@ -280,9 +319,17 @@ public class SpeedMinev1 extends Module {
 
     private final Setting<Boolean> notOnUse = sgSwap.add(new BoolSetting.Builder()
         .name("not-on-use")
-        .description("Won't swap (or send Stop) while using an item.")
+        .description("Won't swap (or send Stop) while using an item in the hand(s) chosen below.")
         .defaultValue(true)
         .visible(() -> swapMode.get() != SwapMode.None)
+        .build()
+    );
+
+    private final Setting<PauseHand> pauseHand = sgSwap.add(new EnumSetting.Builder<PauseHand>()
+        .name("pause-hand")
+        .description("Which hand's item-use pauses swapping. MainHand: only pause for main-hand use. OffHand: only pause for offhand use (e.g. eating). Both: pause for either.")
+        .defaultValue(PauseHand.MainHand)
+        .visible(notOnUse::get)
         .build()
     );
 
@@ -413,6 +460,34 @@ public class SpeedMinev1 extends Module {
         .build()
     );
 
+    private final Setting<Boolean> renderPunch = sgRender.add(new BoolSetting.Builder()
+        .name("render-punch")
+        .description("On mining start, the box flashes oversized, zooms down small, then grows with real progress.")
+        .defaultValue(true)
+        .visible(() -> render.get() && renderStyle.get() != RenderStyle.Static)
+        .build()
+    );
+
+    private final Setting<Double> punchScale = sgRender.add(new DoubleSetting.Builder()
+        .name("punch-scale")
+        .description("How oversized the initial flash is, as a multiple of a full block.")
+        .defaultValue(1.4)
+        .min(1.0)
+        .sliderRange(1.0, 2.5)
+        .visible(() -> render.get() && renderStyle.get() != RenderStyle.Static && renderPunch.get())
+        .build()
+    );
+
+    private final Setting<Double> punchDuration = sgRender.add(new DoubleSetting.Builder()
+        .name("punch-duration")
+        .description("Seconds for the initial flash to decay down to the normal growth curve.")
+        .defaultValue(0.18)
+        .min(0.05)
+        .sliderRange(0.05, 0.6)
+        .visible(() -> render.get() && renderStyle.get() != RenderStyle.Static && renderPunch.get())
+        .build()
+    );
+
     private final Setting<SettingColor> readySideColor = sgRender.add(new ColorSetting.Builder()
         .name("ready-side-color")
         .description("Side color when ready.")
@@ -449,6 +524,8 @@ public class SpeedMinev1 extends Module {
     public final List<MyBlock> blocks = new ArrayList<>();
     public Consumer<BlockPos> beforeStop;
     private final ConcurrentLinkedQueue<BlockPos> airUpdates = new ConcurrentLinkedQueue<>();
+    private final Map<BlockPos, Integer> startTicks = new HashMap<>();
+    private float sentYaw, sentPitch;
     private volatile boolean resetPending;
     private boolean normalSwapped;
     private boolean actPending;
@@ -460,6 +537,10 @@ public class SpeedMinev1 extends Module {
     private int holdSlot = -1;
     private int holdTick;
     private int holdRelease;
+
+    // packet-hold phantom slot tracking
+    private int serverSlot = -1;
+    private int spoofSlot = -1;
 
     private double anim; // animation clock, seconds (advanced once per frame)
 
@@ -498,10 +579,13 @@ public class SpeedMinev1 extends Module {
     }
 
     private void clearTargets() {
+        unspoof();
+        serverSlot = -1;
         releaseHold();
         blockPool.freeAll(blocks);
         blocks.clear();
         airUpdates.clear();
+        startTicks.clear();
         if (normalSwapped) {
             normalSwapped = false;
             // CHANGED: through SwapManager so the HoldingManager stays in sync
@@ -517,8 +601,43 @@ public class SpeedMinev1 extends Module {
     @EventHandler
     private void onPacketReceive(PacketEvent.Receive event) {
         if (event.packet instanceof ClientboundRespawnPacket) resetPending = true;
+        else if (event.packet instanceof ClientboundPlayerPositionPacket) log("§cSETBACK/teleport");
         else if (event.packet instanceof ClientboundBlockUpdatePacket p && p.getBlockState().isAir())
             airUpdates.add(p.getPos().immutable());
+    }
+
+    @EventHandler
+    private void onPacketSend(PacketEvent.Send event) {
+        if (event.packet instanceof ServerboundMovePlayerPacket m && m.hasRotation()) {
+            sentYaw = m.getYRot(sentYaw);
+            sentPitch = m.getXRot(sentPitch);
+        } else if (event.packet instanceof ServerboundSetCarriedItemPacket c) {
+            serverSlot = c.getSlot();
+        } else if (spoofSlot != -1 && serverSlot == spoofSlot && needsRealSlot(event.packet)) {
+            mc.getConnection().send(new ServerboundSetCarriedItemPacket(mc.player.getInventory().getSelectedSlot()));
+        }
+    }
+
+    private void log(String msg) {
+        if (!debug.get()) return;
+        mc.execute(() -> {
+            if (mc.player != null) mc.player.sendSystemMessage(Component.literal("§b[SM " + mc.player.tickCount + "]§r " + msg));
+        });
+    }
+
+    private void debugStop(MyBlock b) {
+        int now = mc.player.tickCount;
+        if (!debug.get() || (b.stopTick != now && now % 10 != 0)) return;
+
+        int slot = mc.player.getInventory().getSelectedSlot();
+        int tool = swapMode.get() == SwapMode.None || !b.toolFound ? slot : b.toolSlot;
+        double delta = BlockUtils.getBreakDelta(tool, b.blockState);
+
+        log(String.format("STOP ticks=%d need=%d prog=%.2f slot=%d tool=%d tps=%.1f",
+            now - startTicks.getOrDefault(b.blockPos, now),
+            (int) Math.ceil(1 / delta),
+            b.progress, slot, tool,
+            TickRate.INSTANCE.getTickRate()));
     }
 
     public boolean isAllowed(BlockPos pos) {
@@ -538,12 +657,33 @@ public class SpeedMinev1 extends Module {
             && mc.player.getMainHandItem().is(Items.TOTEM_OF_UNDYING);
     }
 
+    // Hard mechanical check: phantom-swapping the slot while you're genuinely using your
+    // MAIN hand would interrupt that use server-side. Not configurable - always main-hand.
+    private boolean usingMainHand() {
+        return mc.player.isUsingItem() && mc.player.getUsedItemHand() == InteractionHand.MAIN_HAND;
+    }
+
+    // Configurable pause check for normal/silent swapping, per pause-hand setting.
+    private boolean blockingUse() {
+        if (!mc.player.isUsingItem()) return false;
+        InteractionHand hand = mc.player.getUsedItemHand();
+        return switch (pauseHand.get()) {
+            case MainHand -> hand == InteractionHand.MAIN_HAND;
+            case OffHand -> hand == InteractionHand.OFF_HAND;
+            case Both -> true;
+        };
+    }
+
     public boolean isExtraBreak() {
         return extraBreak.get();
     }
 
     public boolean isRebreakHeld() {
         return rebreak.get() && rebreakBind.get().isSet() && rebreakBind.get().isPressed();
+    }
+
+    public boolean canRebreak() {
+        return canRebreakNow();
     }
 
     private boolean isInstant() {
@@ -581,6 +721,42 @@ public class SpeedMinev1 extends Module {
 
     private void afterAction() {
         if (rotate.get() && RotationManager.isSilentRotationMode()) RotationManager.get().flushActions();
+    }
+
+    private boolean noSwap() {
+        return swapMode.get() == SwapMode.None && !packetHold.get();
+    }
+
+    private boolean spoof(int slot) {
+        if (usingMainHand()) return false;
+        if (safeSwap.get() && lowHealthTotem()) {
+            unspoof();
+            return false;
+        }
+        int current = serverSlot == -1 ? mc.player.getInventory().getSelectedSlot() : serverSlot;
+        spoofSlot = slot;
+        if (current != slot) mc.getConnection().send(new ServerboundSetCarriedItemPacket(slot));
+        return true;
+    }
+
+    private void unspoof() {
+        if (spoofSlot == -1) return;
+        boolean active = serverSlot == spoofSlot;
+        spoofSlot = -1;
+        if (active && mc.player != null && mc.getConnection() != null)
+            mc.getConnection().send(new ServerboundSetCarriedItemPacket(mc.player.getInventory().getSelectedSlot()));
+    }
+
+    private boolean needsRealSlot(Packet<?> packet) {
+        if (packet instanceof ServerboundPlayerActionPacket a) {
+            return switch (a.getAction()) {
+                case START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, ABORT_DESTROY_BLOCK -> false;
+                default -> true;
+            };
+        }
+        return packet instanceof ServerboundUseItemOnPacket
+            || packet instanceof ServerboundUseItemPacket
+            || packet instanceof ServerboundInteractPacket;
     }
 
     @EventHandler
@@ -689,6 +865,7 @@ public class SpeedMinev1 extends Module {
                 continue;
             }
             if (!b.mining) continue;
+            holdTool(b);
             b.tick(scale);
 
             if (b.delayed) {
@@ -702,9 +879,27 @@ public class SpeedMinev1 extends Module {
         }
     }
 
+    /** packet-hold's continuous server-side hold. No-op unless packet-hold is on. */
+    private void holdTool(MyBlock b) {
+        if (!packetHold.get()) {
+            unspoof();
+            return;
+        }
+        if (b.broken) return;
+        if (mc.player.tickCount - b.startTime < packetHoldDelay.get()) {
+            unspoof();
+            return;
+        }
+        b.refreshTool();
+        if (b.toolFound) spoof(b.toolSlot);
+    }
+
     private void swapBackIfDone() {
+        for (MyBlock b : blocks) {
+            if (b.mining && (!b.broken || (isInstant() && async.get() && canRebreakNow()))) return;
+        }
+        unspoof();
         if (!normalSwapped) return;
-        for (MyBlock b : blocks) if (b.mining && !b.broken) return;
         normalSwapped = false;
         // CHANGED: through SwapManager so the HoldingManager stays in sync
         if (swapBack.get()) SwapManager.get().swapBack();
@@ -725,6 +920,23 @@ public class SpeedMinev1 extends Module {
             b.stopSent = true;
             afterAction();
         }
+    }
+
+    private void sendSwing() {
+        mc.player.connection.send(new net.minecraft.network.protocol.game.ServerboundSwingPacket(InteractionHand.MAIN_HAND));
+    }
+
+    private void sendAction(ServerboundPlayerActionPacket.Action action, BlockPos pos, Direction direction) {
+        mc.player.connection.send(new ServerboundPlayerActionPacket(action, pos, direction));
+    }
+
+    private void sendStartPackets(BlockPos pos, Direction direction) {
+        startTicks.put(pos.immutable(), mc.player.tickCount);
+        GrimMode gm = grimMode.get();
+        log("START " + pos.toShortString() + " grim=" + gm);
+        if (gm == GrimMode.Grim) sendAction(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, direction);
+        sendAction(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, direction);
+        if (gm == GrimMode.OldGrim) sendAction(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos.above(OLD_GRIM_Y_OFFSET), direction);
     }
 
     private void rotateFor(MyBlock b) {
@@ -759,7 +971,7 @@ public class SpeedMinev1 extends Module {
         return false;
     }
 
-    // ── Silent tool hold ──────────────────────────────────────────────────────
+    // ── Silent tool hold (normal/silent swap-mode) ───────────────────────────
 
     private boolean holding() {
         return holdSlot != -1;
@@ -784,6 +996,7 @@ public class SpeedMinev1 extends Module {
 
     /** Swap one tick early so the tool has been held through a server tick when Stop goes out. */
     private void prepareHold(MyBlock b) {
+        if (packetHold.get()) return;
         if (swapMode.get() != SwapMode.Silent || hold121.get() != HoldMode.Tick) return;
         if (holding() || b.delayed || b.broken || !b.mining) return;
 
@@ -792,7 +1005,7 @@ public class SpeedMinev1 extends Module {
 
         b.refreshTool();
         if (!b.toolFound || b.toolSlot == mc.player.getInventory().getSelectedSlot()) return;
-        if (notOnUse.get() && mc.player.isUsingItem()) return;
+        if (notOnUse.get() && blockingUse()) return;
         if (safeSwap.get() && lowHealthTotem()) return;
 
         beginHold(b.toolSlot, HOLD_TIMEOUT);
@@ -803,11 +1016,12 @@ public class SpeedMinev1 extends Module {
      * on its tick. Once it should be ready, put the best tool in the hand for a couple of ticks.
      */
     private void finishDelayed(MyBlock b) {
+        if (packetHold.get()) return;
         if (b.progress < 1.0 || swapMode.get() == SwapMode.None) return;
 
         b.refreshTool();
         if (!b.toolFound || b.toolSlot == mc.player.getInventory().getSelectedSlot()) return;
-        if (notOnUse.get() && mc.player.isUsingItem()) return;
+        if (notOnUse.get() && blockingUse()) return;
         if (safeSwap.get() && lowHealthTotem()) return;
 
         if (swapMode.get() == SwapMode.Silent) {
@@ -822,11 +1036,10 @@ public class SpeedMinev1 extends Module {
         int selected = mc.player.getInventory().getSelectedSlot();
         for (MyBlock o : blocks) {
             if (o == except || !o.mining || o.delayed || o.stopSent || o.broken) continue;
-            mc.player.connection.send(new ServerboundPlayerActionPacket(
-                ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, o.blockPos, o.direction));
+            sendAction(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, o.blockPos, o.direction);
             o.delayed = true;
             o.refreshTool();
-            int slot = swapMode.get() == SwapMode.None || !o.toolFound ? selected : o.toolSlot;
+            int slot = noSwap() || !o.toolFound ? selected : o.toolSlot;
             o.progress = BlockUtils.getBreakDelta(slot, o.blockState) * (mc.player.tickCount - o.startTime + 1);
         }
     }
@@ -834,11 +1047,27 @@ public class SpeedMinev1 extends Module {
     private boolean sendStop(MyBlock b) {
         b.refreshTool();
 
+        if (packetHold.get()) {
+            int sel = mc.player.getInventory().getSelectedSlot();
+            // Mechanical check, not a preference: genuine main-hand use must get a real swap, not a phantom one.
+            boolean eating = usingMainHand();
+
+            if (b.toolFound && b.toolSlot != sel && eating) {
+                if (safeSwap.get() && lowHealthTotem()) return false;
+                markStop(b);
+                return SwapManager.get().runPacket(b.toolSlot, () -> sendStopPackets(b));
+            }
+            if (b.toolFound && !spoof(b.toolSlot)) return false;
+            markStop(b);
+            sendStopPackets(b);
+            return true;
+        }
+
         SwapMode mode = swapMode.get();
         int selected = mc.player.getInventory().getSelectedSlot();
         boolean wantsSwap = mode != SwapMode.None && b.toolFound && b.toolSlot != selected;
         boolean swap = wantsSwap
-            && (!mc.player.isUsingItem() || !notOnUse.get())
+            && (!blockingUse() || !notOnUse.get())
             && (!safeSwap.get() || !lowHealthTotem());
 
         if (wantsSwap && !swap) return false;
@@ -860,7 +1089,6 @@ public class SpeedMinev1 extends Module {
 
         markStop(b);
 
-        // CHANGED: all swapping goes through SwapManager; the old HoldingManager check is gone.
         if (swap && mode == SwapMode.Silent) {
             // Server-only swap by packet: swap to the tool, send the Stop packets, swap back.
             return SwapManager.get().runPacket(b.toolSlot, () -> sendStopPackets(b));
@@ -884,16 +1112,14 @@ public class SpeedMinev1 extends Module {
 
     /** The packets of a Stop (plus the Fast-rebreak re-arm). Runs while the right tool is held server-side. */
     private void sendStopPackets(MyBlock b) {
-        mc.player.connection.send(new ServerboundPlayerActionPacket(
-            ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, b.blockPos, b.direction));
+        debugStop(b);
+        sendAction(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, b.blockPos, b.direction);
+        sendSwing();
 
         if (isFast() && canRebreakNow()) {
-            mc.player.connection.send(new ServerboundPlayerActionPacket(
-                ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, b.blockPos, b.direction));
-            mc.player.connection.send(new ServerboundPlayerActionPacket(
-                ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, b.blockPos, b.direction));
-            mc.player.connection.send(new ServerboundPlayerActionPacket(
-                ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, b.blockPos, b.direction));
+            sendAction(ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, b.blockPos, b.direction);
+            sendAction(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, b.blockPos, b.direction);
+            sendAction(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, b.blockPos, b.direction);
             b.armed = true;
             b.progress = 0;
             b.startTime = mc.player.tickCount;
@@ -940,6 +1166,7 @@ public class SpeedMinev1 extends Module {
         // Render smoothing: last per-tick gain and when it was applied
         private double lastDelta;
         private long lastTickNs;
+        private long spawnNs = Long.MIN_VALUE;
 
         public MyBlock set(BlockPos pos, Direction dir) {
             blockPos = pos;
@@ -970,6 +1197,7 @@ public class SpeedMinev1 extends Module {
             progress = 0;
             lastDelta = 0;
             lastTickNs = 0;
+            spawnNs = Long.MIN_VALUE;
             timer = noBreakDelay.get() ? 0 : delay.get();
             startTime = mc.player.tickCount;
         }
@@ -990,7 +1218,7 @@ public class SpeedMinev1 extends Module {
 
         public void tick(float scale) {
             refreshTool();
-            int slot = swapMode.get() == SwapMode.None || !toolFound
+            int slot = noSwap() || !toolFound
                 ? mc.player.getInventory().getSelectedSlot() : toolSlot;
             double gain = BlockUtils.getBreakDelta(slot, blockState) * scale;
             progress += gain;
@@ -1019,6 +1247,7 @@ public class SpeedMinev1 extends Module {
             int limit = (int) (stallTimeout.get() / Math.max(0.25f, scale()));
             if (now - stopTick < limit) return false;
             if (++attempts > MAX_ATTEMPTS) return true;
+            log("§eRETRY #" + attempts);
             resync();
             return false;
         }
@@ -1060,6 +1289,7 @@ public class SpeedMinev1 extends Module {
                     broken = false;
                     stopSent = false;
                     mining = true;
+                    spawnNs = System.nanoTime();
                     stopTick = -1;
                     startTime = now;
                     return false;
@@ -1109,36 +1339,32 @@ public class SpeedMinev1 extends Module {
         private void sendStart() {
             if (mining) return;
 
-            mc.player.swing(InteractionHand.MAIN_HAND);
             parkOthers(this);
             startTime = mc.player.tickCount;
             stopTick = -1;
-            mc.getConnection().send(new ServerboundPlayerActionPacket(
-                ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, blockPos, direction
-            ));
-            if (grim.get()) {
-                mc.getConnection().send(new ServerboundPlayerActionPacket(
-                    ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, blockPos.above(1420), direction
-                ));
-            }
+            sendStartPackets(blockPos, direction);
+            mc.player.swing(InteractionHand.MAIN_HAND);
             mining = true;
+            spawnNs = System.nanoTime();
+            // packet-hold's phantom swap runs AFTER the real Start packet, not before - the real
+            // Start should go out while you're still genuinely on your visible slot.
+            holdTool(this);
 
             if (instantBreak.get() && !delayed) {
                 refreshTool();
-                int slot = swapMode.get() == SwapMode.None || !toolFound
+                int slot = noSwap() || !toolFound
                     ? mc.player.getInventory().getSelectedSlot() : toolSlot;
                 double delta = BlockUtils.getBreakDelta(slot, blockState);
                 if (delta >= stopThreshold.get()) {
                     progress = delta;
-                    if (sendStop(this)) stopSent = true;
+                    if (delta >= 1.0) stopSent = true;
+                    else if (sendStop(this)) stopSent = true;
                 }
             }
         }
 
         private void sendAbort() {
-            mc.getConnection().send(new ServerboundPlayerActionPacket(
-                ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, blockPos, direction
-            ));
+            sendAction(ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, blockPos, direction);
         }
 
         /** Progress 0..1 toward this block's own target, extrapolated up to one tick ahead. */
@@ -1155,6 +1381,20 @@ public class SpeedMinev1 extends Module {
             double goal = displayFraction();
             shown += (goal - shown) * Math.min(1.0, event.frameTime * smoothSpeed.get());
             if (Math.abs(goal - shown) < 0.002) shown = goal;
+        }
+
+        // Overlay: on mining start, flashes oversized then decays fast toward 0. The real
+        // progress-based half keeps rising underneath, so whichever is bigger wins - giving
+        // a big -> small -> grow-with-progress look, with no discontinuity.
+        private double punchHalf(double normalHalf) {
+            if (!renderPunch.get() || spawnNs == Long.MIN_VALUE) return normalHalf;
+            double t = (System.nanoTime() - spawnNs) / 1_000_000_000.0;
+            double dur = punchDuration.get();
+            if (t < 0 || t >= dur) return normalHalf;
+            double frac = t / dur;
+            double decay = 1.0 - (frac * frac * frac);
+            double big = 0.5 * punchScale.get();
+            return Math.max(big * decay, normalHalf);
         }
 
         public void render(Render3DEvent event) {
@@ -1193,7 +1433,7 @@ public class SpeedMinev1 extends Module {
 
             // Ease-out so growth is fast at first, then settles
             double e = 1.0 - Math.pow(1.0 - shown, 3);
-            double half = Math.max(0.02, e / 2.0) - 0.002;
+            double half = punchHalf(Math.max(0.02, e / 2.0) - 0.002);
 
             event.renderer.box(cx - half, cy - half, cz - half, cx + half, cy + half, cz + half,
                 sideCol, lineCol, shapeMode.get(), 0);
@@ -1220,7 +1460,7 @@ public class SpeedMinev1 extends Module {
                 new Color(0, 0, 0, 0), withAlpha(base, (int) (110 + 100 * pulse)), ShapeMode.Lines, 0);
 
             // 2) Growing shell: bright outline + denser fill
-            double half = Math.max(0.02, e / 2.0) - 0.002;
+            double half = punchHalf(Math.max(0.02, e / 2.0) - 0.002);
             event.renderer.box(cx - half, cy - half, cz - half, cx + half, cy + half, cz + half,
                 withAlpha(base, Math.min(255, growSideAlpha.get() + 40)), withAlpha(lineCol, 255),
                 shapeMode.get(), 0);

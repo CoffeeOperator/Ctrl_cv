@@ -214,6 +214,10 @@ public class AutoMine extends Module {
         .name("safe").description("Only mines blocks with 600+ blast resistance (obsidian class).")
         .defaultValue(false).visible(feet::get).build());
 
+    private final Setting<Boolean> frontBack = sgTargets.add(new BoolSetting.Builder()
+        .name("front-back").description("Also prioritizes the blocks directly in front of and behind the target's facing direction, to force them to turn and interrupt their aim.")
+        .defaultValue(false).visible(feet::get).build());
+
     private final Setting<Boolean> self = sgTargets.add(new BoolSetting.Builder()
         .name("self").description("Mines your own overhead, face or floor blocks to escape traps.")
         .defaultValue(true).build());
@@ -270,6 +274,14 @@ public class AutoMine extends Module {
         .name("min-self-distance").description("Won't place crystals closer to you than this.")
         .defaultValue(3.0).range(0, 6).sliderRange(0, 6).build());
 
+    private final Setting<Boolean> rebreakSync = sgCrystal.add(new BoolSetting.Builder()
+        .name("rebreak-sync").description("If the target rebuilds a surround block, lets SpeedMinev1's auto-rebreak keep mining that exact spot and reapplies the same crystal timing on every rebreak, not just the first break.")
+        .defaultValue(true).build());
+
+    private final Setting<Double> preStageProgress = sgCrystal.add(new DoubleSetting.Builder()
+        .name("pre-stage-progress").description("Mining progress fraction (0-1) at which to pre-place the crystal, before the block actually breaks. Lower = earlier and faster, but risks the target moving first.")
+        .defaultValue(0.6).min(0.1).max(0.95).sliderMax(0.95).build());
+
     private final Setting<Boolean> crystalSync = sgPush.add(new BoolSetting.Builder()
         .name("crystal-sync").description("Hands the broken surround spot to AutoCrystal instead of pushing the target.")
         .defaultValue(true).build());
@@ -312,6 +324,10 @@ public class AutoMine extends Module {
     private Player target;
     private Kind primaryKind, secondaryKind;
     private BlockPos primaryPos, secondaryPos, recentSelf, crystalBase, crystalGate;
+    private BlockPos crystalWatchPos, pendingRebreakPos;
+    private Player crystalWatchTarget;
+    private Kind crystalWatchKind;
+    private boolean crystalStaged, wasWatchBroken;
     private boolean trapped;
     private int ticks, cooldown, pistonStage, primaryPriority, secondaryPriority, recentSelfTick, recentSelfPriority, crystalTick, startTick, lastBreakTick, rotated;
 
@@ -328,6 +344,10 @@ public class AutoMine extends Module {
         target = null;
         primaryKind = secondaryKind = null;
         primaryPos = secondaryPos = recentSelf = crystalBase = crystalGate = null;
+        crystalWatchPos = pendingRebreakPos = null;
+        crystalWatchTarget = null;
+        crystalWatchKind = null;
+        crystalStaged = wasWatchBroken = false;
         trapped = false;
         ticks = cooldown = pistonStage = primaryPriority = secondaryPriority = recentSelfTick = recentSelfPriority = startTick = rotated = 0;
         lastBreakTick = -100;
@@ -336,6 +356,10 @@ public class AutoMine extends Module {
     @Override
     public void onDeactivate() {
         jobs.clear();
+        crystalWatchPos = pendingRebreakPos = null;
+        crystalWatchTarget = null;
+        crystalWatchKind = null;
+        crystalStaged = wasWatchBroken = false;
 
         SpeedMinev1 sm = Modules.get().get(SpeedMinev1.class);
         if (sm != null) {
@@ -379,6 +403,9 @@ public class AutoMine extends Module {
         speedMine.beforeStop = this::onBeforeStop;
 
         if (!speedMine.isActive()) return;
+
+        updateCrystalWatch();
+
         if (pauseOnUse.get() && mc.player.isUsingItem()) return;
 
         trapped = self.get() && untrap.get() && isTrapped();
@@ -466,6 +493,20 @@ public class AutoMine extends Module {
         startTick = ticks;
 
         if (c.kind == Kind.Feet) placeSupport(primary);
+
+        if (c.kind == Kind.Feet && surroundCrystal.get() && !primary.equals(crystalWatchPos)) {
+            crystalWatchPos = primary;
+            crystalWatchTarget = t;
+            crystalWatchKind = Kind.Feet;
+            crystalStaged = false;
+            wasWatchBroken = false;
+        } else if (c.kind == Kind.Head && civ.get() && inHole(t) && !primary.equals(crystalWatchPos)) {
+            crystalWatchPos = primary;
+            crystalWatchTarget = t;
+            crystalWatchKind = Kind.Head;
+            crystalStaged = false;
+            wasWatchBroken = false;
+        }
 
         if (secondary != null) {
             int secDelay = secondaryDelay();
@@ -620,6 +661,8 @@ public class AutoMine extends Module {
         }
 
         if (kind == Kind.Feet && valid(target)) {
+            pendingRebreakPos = (rebreakSync.get() && speedMine.canRebreak()) ? primaryPos : null;
+
             if (crystalBase != null || (surroundCrystal.get() && surroundPost.get() && placeCrystal(primaryPos.below(), null))) {
                 finishCycle();
                 return true;
@@ -782,10 +825,28 @@ public class AutoMine extends Module {
 
         if (list.isEmpty()) return;
 
-        list.sort(Comparator.comparingDouble(p -> mining(p) ? -1e6 : p.equals(city) ? -1e3 : eye.distanceToSqr(Vec3.atCenterOf(p))));
+        BlockPos frontPos = null, backPos = null;
+        if (frontBack.get()) {
+            Direction frontDir = facingDirection(t);
+            frontPos = city.relative(frontDir);
+            backPos = city.relative(frontDir.getOpposite());
+        }
+        BlockPos finalFront = frontPos, finalBack = backPos;
+
+        list.sort(Comparator.comparingDouble(p ->
+            mining(p) ? -1e6
+                : (p.equals(finalFront) || p.equals(finalBack)) ? -1e4
+                : p.equals(city) ? -1e3
+                : eye.distanceToSqr(Vec3.atCenterOf(p))));
 
         if (speedMine.isExtraBreak() && list.size() >= 2) c.offer(600, Kind.Feet, list.get(0), list.get(1));
         else c.offer(600, Kind.Feet, list.get(0), null);
+    }
+
+    private Direction facingDirection(Player t) {
+        Vec3 look = t.getLookAngle();
+        if (Math.abs(look.x) > Math.abs(look.z)) return look.x > 0 ? Direction.EAST : Direction.WEST;
+        return look.z > 0 ? Direction.SOUTH : Direction.NORTH;
     }
 
     private void head(Candidates c, Player t) {
@@ -1038,14 +1099,50 @@ public class AutoMine extends Module {
     }
 
     private void onBeforeStop(BlockPos pos) {
-        if (crystalBase != null || !pos.equals(primaryPos) || !valid(target)) return;
+        if (!pos.equals(crystalWatchPos)) return;
+        applyCrystalLogic(pos, crystalWatchTarget, crystalWatchKind);
+    }
 
-        if (civ.get() && primaryKind == Kind.Head && inHole(target)) {
+    private void applyCrystalLogic(BlockPos pos, Player t, Kind kind) {
+        if (kind == null || crystalBase != null || !valid(t)) return;
+
+        if (kind == Kind.Head && civ.get() && inHole(t)) {
             placeCrystal(pos, pos);
-        } else if (surroundCrystal.get() && primaryKind == Kind.Feet) {
-            BlockPos at = sideCrystalSpot(pos, target);
+        } else if (kind == Kind.Feet && surroundCrystal.get()) {
+            BlockPos at = sideCrystalSpot(pos, t);
             if (at != null) placeCrystal(at.below(), pos);
         }
+    }
+
+    private void updateCrystalWatch() {
+        if (crystalWatchPos == null) return;
+
+        if (!speedMine.isMiningBlock(crystalWatchPos) || !valid(crystalWatchTarget)) {
+            crystalWatchPos = null;
+            crystalWatchTarget = null;
+            crystalWatchKind = null;
+            crystalStaged = false;
+            wasWatchBroken = false;
+            return;
+        }
+
+        SpeedMinev1.MyBlock mb = null;
+        for (SpeedMinev1.MyBlock b : speedMine.blocks) {
+            if (b.blockPos.equals(crystalWatchPos)) {
+                mb = b;
+                break;
+            }
+        }
+        if (mb == null) return;
+
+        if (wasWatchBroken && !mb.broken) crystalStaged = false;
+        wasWatchBroken = mb.broken;
+
+        if (crystalBase != null || crystalStaged || !mb.mining || mb.broken) return;
+        if (mb.progress / mb.target() < preStageProgress.get()) return;
+
+        crystalStaged = true;
+        applyCrystalLogic(crystalWatchPos, crystalWatchTarget, crystalWatchKind);
     }
 
     private BlockPos sideCrystalSpot(BlockPos mined, Player t) {
@@ -1247,7 +1344,12 @@ public class AutoMine extends Module {
     }
 
     private void finishCycle() {
-        drop();
+        if (pendingRebreakPos != null) {
+            releaseForRebreak(pendingRebreakPos);
+            pendingRebreakPos = null;
+        } else {
+            drop();
+        }
         cooldown = cooldownTicks.get();
         if (autoDisable.get()) toggle();
     }
@@ -1263,6 +1365,20 @@ public class AutoMine extends Module {
         primaryKind = secondaryKind = null;
         secondaryPriority = 0;
         pistonStage = 0;
+    }
+
+    private void releaseForRebreak(BlockPos keepPos) {
+        airSeen.clear();
+        pending.clear();
+
+        if (secondaryPos != null) speedMine.removeTarget(secondaryPos);
+        if (primaryPos != null && !primaryPos.equals(keepPos)) speedMine.removeTarget(primaryPos);
+
+        primaryPos = secondaryPos = null;
+        primaryKind = secondaryKind = null;
+        secondaryPriority = 0;
+        pistonStage = 0;
+        target = null;
     }
 
     private void drop() {
